@@ -12,6 +12,13 @@ const say=(el,msg)=>$(el).textContent=msg
 const state=msg=>say('state','●　'+msg)
 const info=msg=>say('info',msg)
 const sleep=ms=>new Promise(r=>setTimeout(r,ms))
+let reconnectTimer,connectTimer,expires
+function countdown(){
+ if(!expires)return
+ const t=Math.max(0,Math.ceil((expires-Date.now())/1000))
+ say('expiry',t?Math.floor(t/60)+' 分 '+String(t%60).padStart(2,'0')+' 秒':'已过期')
+}
+if(host)setInterval(countdown,1000)
 $('role').textContent=host?'Mac 主机':'呼叫端'
 async function api(path,data={}){
  const r=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth,id,...data}),signal:AbortSignal.timeout(15000)})
@@ -25,12 +32,13 @@ function mute(){
 function end(msg='通话已结束',notify=true){
  if(stopped)return
  stopped=true;mute()
+ clearTimeout(reconnectTimer);clearTimeout(connectTimer)
  if((id||armed)&&notify)fetch(id?'/end':'/refresh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth,id}),keepalive:true}).catch(()=>{})
  stream?.getTracks().forEach(t=>t.stop())
  pc?.close()
  if(audio){audio.pause();audio.srcObject=null}
  $('screen').srcObject=null
- for(const k of ['screen','controls','route','pair'])show(k,false)
+ for(const k of ['screen','viewer','controls','route','pair'])show(k,false)
  state('已断开');say('title',msg);say('pin','');info('')
  say('hint',host?(armed?'已结束自动接听，请检查是否有未完成任务':'请在 Skydive 中停止任务并静音'):'请重新扫描 Mac 上的二维码')
  if(host&&(id||armed))setTimeout(()=>location.reload(),3500)
@@ -41,15 +49,36 @@ function peer(){
  pc=new RTCPeerConnection({iceServers:[]})
  pc.onconnectionstatechange=()=>{
   if(stopped)return
-  if(['disconnected','failed','closed'].includes(pc.connectionState))return end('连接已断开')
+  if(pc.connectionState==='disconnected'){
+   mute();state('网络中断，正在重连')
+   $('talk').disabled=true
+   reconnectTimer??=setTimeout(()=>end('连接已断开，请重新扫码'),8000)
+   return
+  }
+  if(['failed','closed'].includes(pc.connectionState))return end('连接失败，请检查 Wi-Fi 是否允许设备互访')
   if(pc.connectionState==='connected'){
+   clearTimeout(reconnectTimer);reconnectTimer=undefined;clearTimeout(connectTimer)
+   $('talk').disabled=false
    state('通话中');say('pin','');say('title','正在共享')
    say('hint',armed?'Skydive 正在监听 · 挂断将关闭语音':routed?'语音已送往所选声卡，请确认 Skydive 已在监听':'仅共享画面，未向 Skydive 送音')
-   if(!host){show('talk',routed);show('full');show('screen');info(routed?'按住说话，松开静音':'主机未启用虚拟麦克风')}
+   if(!host){
+    show('talk',routed);show('full');show('viewer');show('screen')
+    info(routed?'按住说话，松开静音':'主机未启用虚拟麦克风')
+    playScreen()
+   }
   }
  }
  return pc
 }
+function watchConnection(){
+ if(!stopped&&pc.connectionState!=='connected')connectTimer=setTimeout(()=>end('媒体连接超时，请检查 Wi-Fi 隔离或防火墙'),20000)
+}
+async function playScreen(){
+ const video=$('screen')
+ if(!video.srcObject)return
+ try{await video.play();show('resume',false)}catch{if(!stopped)show('resume')}
+}
+$('resume').onclick=playScreen
 async function describe(sdp){
  await pc.setLocalDescription(sdp)
  for(let n=0;n<60&&pc.iceGatheringState!=='complete';n++)await sleep(80)
@@ -64,15 +93,27 @@ async function capture(request){
 }
 $('dial').onclick=async()=>{
  show('dial',false);show('end');state('正在拨号')
+ if(!navigator.mediaDevices?.getUserMedia)return end('请在 Safari 或 Chrome 中打开可信 HTTPS 页面')
  try{
   await capture(navigator.mediaDevices.getUserMedia({audio:true}))
+ }catch(e){
+  if(stopped)return
+  state('麦克风不可用')
+  say('hint',e.name==='NotAllowedError'?'请在浏览器的网站设置中允许麦克风，然后重试。若系统拒绝权限，请检查证书信任。':'请检查麦克风是否被其他应用占用，再点重试。')
+  show('end',false);say('dial','重试拨号');show('dial')
+  return
+ }
+ try{
   mute()
   peer()
-  pc.ontrack=e=>{$('screen').srcObject=new MediaStream([e.track])}
+  pc.ontrack=e=>{$('screen').srcObject=new MediaStream([e.track]);e.track.onunmute=playScreen}
   pc.addTransceiver('video',{direction:'recvonly'})
   pc.addTransceiver(stream.getAudioTracks()[0],{direction:'sendonly'})
-  const result=await api('dial',{sdp:await describe(await pc.createOffer())})
+  const sdp=await describe(await pc.createOffer())
+  if(stopped)return
+  const result=await api('dial',{sdp})
   id=auth=result.id;last=Date.now()
+  if(stopped){await api('end');return}
   say('pin',result.pin);state('等待接听');say('hint','自动接听会启动 Skydive，请稍候。手动接听请核对六位码。')
  }catch(e){end(e.message)}
 }
@@ -155,6 +196,7 @@ $('accept').onclick=async()=>{
   pc.addTrack(stream.getVideoTracks()[0])
   const result=await api('answer',{sdp:await describe(await pc.createAnswer()),routed,autoInput})
   if(result.error)throw Error(result.error)
+  watchConnection()
   if(autoInput)info(armed?'已切换至 BlackHole 2ch':'系统输入已设为 BlackHole 2ch · 挂断前请先静音 Skydive')
  }catch(e){end(e.message)}
 }
@@ -167,7 +209,12 @@ $('talk').onpointerdown=e=>{
 for(const name of ['pointerup','pointercancel','lostpointercapture'])$('talk').addEventListener(name,mute)
 window.addEventListener('blur',mute)
 document.addEventListener('visibilitychange',mute)
-$('full').onclick=()=>{const v=$('screen');if(v.requestFullscreen)v.requestFullscreen();else v.webkitEnterFullscreen?.()}
+$('full').onclick=()=>{
+ const viewer=$('viewer'),zoom=viewer.classList.toggle('zoom')
+ say('full',zoom?'还原':'放大')
+ viewer.scrollLeft=(viewer.scrollWidth-viewer.clientWidth)/2
+ viewer.scrollTop=(viewer.scrollHeight-viewer.clientHeight)/2
+}
 $('copy').onclick=async()=>{await navigator.clipboard.writeText(link);info('已复制一次性邀请，请只发给自己的设备')}
 $('refresh').onclick=()=>api('refresh').catch(e=>info(e.message))
 $('shutdown').onclick=async()=>{
@@ -200,14 +247,21 @@ async function poll(){
    }else if(x.qr){
     if(armed&&armed!==x.invite)return end('自动接听码已过期',false)
     known=x.invite;link=x.link;$('qr').src=x.qr;show('pair');show('route',!armed)
+    expires=x.expires;countdown()
+    say('endpoint',new URL(link).host+' · 核对证书')
+    say('fingerprint',x.fingerprint)
     if(armed){state('自动接听已开启');say('title','请用手机扫码拨号');return}
     state('等待来电');say('title','拨给这台 Mac');say('hint','')
    }
   }else if(x.answer&&!answered){
    routed=x.routed;answered=true;state('正在接通')
    await pc.setRemoteDescription({type:'answer',sdp:x.answer})
+   watchConnection()
   }
- }catch(e){if(Date.now()-last>10000||e.message.includes('结束')||answered)end(e.message,false)}
+ }catch(e){
+  if(e.message.includes('结束'))end(e.message,false)
+  else if(Date.now()-last>10000||e.name==='OperationError')end('连接中断，请检查网络')
+ }
  finally{busy=false}
 }
 if(!auth)end('请用完整邀请链接打开',false)

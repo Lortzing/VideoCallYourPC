@@ -95,7 +95,7 @@ function handler(host){
      if(known===invite)return json({idle:true})
      const link=remote+'/#'+invite
      qr??='data:image/png;base64,'+run('.local/qr',[link]).toString('base64')
-     return json({idle:true,invite,link,qr})
+     return json({idle:true,invite,link,qr,expires,fingerprint:new X509Certificate(read(cert)).fingerprint256})
     }
     call.host=Date.now()
     return json({id:call.id,auto:call.auto,pin:call.pin,offer:id===call.id?undefined:call.offer})

@@ -1,1 +1,1 @@
-{"name":"videocallyourpc","version":"0.3.0","private":true,"license":"MIT","type":"module","scripts":{"start":"node server.js","test":"node test/routing.js && node test/call.js","test:audio":"node test/blackhole.js"},"devDependencies":{"playwright-core":"^1.66.0"}}
+{"name":"videocallyourpc","version":"0.3.1","private":true,"license":"MIT","type":"module","scripts":{"start":"node server.js","test":"node test/routing.js && node test/call.js","test:audio":"node test/blackhole.js"},"devDependencies":{"playwright-core":"^1.66.0"}}

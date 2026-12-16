@@ -14,3 +14,23 @@ body:has(video:not([hidden])) section{width:96vw;padding:6px}
 body:has(video:not([hidden])) :is(header,footer,h1,#hint){display:none}
 #info:empty{display:none}button:disabled{opacity:.45}footer{justify-content:center}
 a,label{font-size:14px;color:#75ecc4}
+details{color:#a5bdbb;font-size:13px;margin:12px auto;max-width:420px}
+summary{cursor:pointer}code{overflow-wrap:anywhere}
+#viewer{width:100%;overflow:auto;overscroll-behavior:contain;border-radius:12px;margin:10px auto}
+#viewer video{display:block}
+#viewer.zoom{max-height:62dvh}
+#viewer.zoom video{width:220%;max-height:none}
+body:has(#viewer:not([hidden])) main{padding:4px}
+body:has(#viewer:not([hidden])) strong{display:none}
+@media (max-width:480px){
+ main{padding:6px}
+ section{width:calc(100vw - 16px)}
+ #controls button{padding:14px 16px;margin:4px}
+}
+@media (orientation:landscape) and (max-height:520px){
+ body:has(#viewer:not([hidden])) section{display:grid;grid-template-columns:minmax(0,1fr) 132px;align-items:center;width:94vw}
+ #viewer,#viewer.zoom{grid-column:1;grid-row:1/3;max-height:90dvh;margin:0}
+ #viewer:not(.zoom) video{max-height:90dvh}
+ body:has(#viewer:not([hidden])) #info{display:none}
+ #controls button{padding:11px 15px}
+}

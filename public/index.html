@@ -15,11 +15,12 @@
 <button id="arm">选屏并开启自动接听</button>
 <p id="policy">自动接听会切换系统输入并启停 Skydive。请只用自己的手机扫描新码。</p>
 <img id="qr" alt="一次性配对二维码">
-<p>同一 Wi-Fi 下用手机扫码<br>5 分钟有效 · 仅可拨打一次</p>
+<p>同一 Wi-Fi 下用手机扫码 · <span id="expiry"></span> · 仅一次</p>
+<details><summary id="endpoint"></summary><p>若手机提示证书不受信任，请先核对地址和 SHA-256 指纹。不要将邀请码或二维码分享给他人。</p><code id="fingerprint"></code></details>
 <button class="soft" id="copy">复制邀请</button><button class="soft" id="refresh">换码</button>
 <button class="soft" id="shutdown">关闭服务</button>
 </div>
-<video id="screen" playsinline autoplay muted hidden></video>
+<div id="viewer" hidden><video id="screen" playsinline autoplay muted hidden></video></div>
 <div id="route" hidden>
 <p id="micStatus"></p>
 <a id="driver" href="https://existential.audio/blackhole/" target="_blank" rel="noopener noreferrer" hidden>从官网安装 BlackHole 2ch</a>
@@ -37,6 +38,7 @@
 <button id="accept" hidden>接听并选屏</button>
 <button id="talk" hidden>按住说话</button>
 <button id="full" class="soft" hidden>放大</button>
+<button id="resume" class="soft" hidden>播放画面</button>
 <button id="end" hidden>挂断</button>
 </div>
 <p id="info"></p>
