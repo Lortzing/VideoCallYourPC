@@ -1,0 +1,57 @@
+<!doctype html><meta charset="utf-8"><title>VideoCallYourPC · Local probe</title>
+<body style="background:#102332;color:white;font:18px system-ui;padding:5%">
+<h1>VideoCallYourPC</h1>
+<p>本机双端自检 · 合成画面 → B / 440 Hz 测试音 → A · 静音检测</p>
+<button onclick="location.reload()">重新测试</button>
+<video autoplay muted playsinline style="display:block;margin-top:20px"></video>
+<pre>连接中…</pre>
+<script>
+const out=document.querySelector('pre'), video=document.querySelector('video')
+const wait=ms=>new Promise(r=>setTimeout(r,ms))
+async function run(){
+ const a=new RTCPeerConnection({iceServers:[]}),b=new RTCPeerConnection({iceServers:[]})
+ const ctx=new AudioContext(), dest=ctx.createMediaStreamDestination(), tone=ctx.createOscillator()
+ const canvas=document.createElement('canvas'),g=canvas.getContext('2d')
+ canvas.width=640;canvas.height=360
+ let tick=0
+ const timer=setInterval(()=>{
+   g.fillStyle='#16514b';g.fillRect(0,0,640,360)
+   g.fillStyle='#b0ffe0';g.font='32px monospace';g.fillText('A → B   '+(++tick),40,170)
+   g.fillRect(40,210,tick*10%560,4)
+ },66)
+ const screen=canvas.captureStream(15)
+ try{
+  if(ctx.state==="suspended"){out.textContent="点击页面启动音频测试";document.addEventListener("click",()=>ctx.resume(),{once:true})}
+  await ctx.resume()
+  tone.connect(dest);tone.start()
+  a.addTransceiver(screen.getVideoTracks()[0],{direction:'sendonly'})
+  a.addTransceiver('audio',{direction:'recvonly'})
+  const silence=ctx.createGain();silence.gain.value=0;silence.connect(ctx.destination)
+  const meter=ctx.createAnalyser(), samples=new Float32Array(2048), player=new Audio(); player.muted=true;player.autoplay=true;document.body.append(player)
+  a.ontrack=e=>{player.srcObject=new MediaStream([e.track]);ctx.createMediaStreamSource(player.srcObject).connect(meter).connect(silence)}
+  b.ontrack=e=>{video.srcObject=new MediaStream([e.track])}
+  async function transfer(from,to,sdp){
+    await from.setLocalDescription(sdp)
+    for(let i=0;i<100 && from.iceGatheringState!=='complete';i++)await wait(50)
+    await to.setRemoteDescription(from.localDescription)
+  }
+  await transfer(a,b,await a.createOffer())
+  b.addTrack(dest.stream.getAudioTracks()[0])
+  await transfer(b,a,await b.createAnswer())
+  async function stats(pc,kind){
+   return [...(await pc.getStats()).values()].find(x=>x.type==='inbound-rtp'&&x.kind===kind)||{}
+  }
+  for(let i=0;i<40;i++){
+   await wait(250)
+   const {framesDecoded}=await stats(b,'video'),{packetsReceived,totalAudioEnergy}=await stats(a,'audio')
+   meter.getFloatTimeDomainData(samples);const peak=Math.max(...samples)
+   const pass=framesDecoded>=15&&packetsReceived>=20&&peak>0.01
+   out.textContent=JSON.stringify({pass,peak,framesDecoded,packetsReceived,totalAudioEnergy,setSinkId:typeof video.setSinkId},null,2)
+   if(pass)return
+  }
+ }finally{
+  clearInterval(timer);a.close();b.close();screen.getTracks().forEach(t=>t.stop());await ctx.close()
+ }
+}
+run().catch(e=>out.textContent=String(e))
+</script>

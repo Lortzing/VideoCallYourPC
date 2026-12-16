@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>VideoCallYourPC · 拨给我的 Mac</title>
+<link rel="stylesheet" href="/app.css">
+<body>
+<header><b>◩　VideoCallYourPC</b><span id="role"></span></header>
+<main>
+<section>
+<small id="state">●　准备连接</small>
+<h1 id="title">我的 Mac</h1>
+<p id="hint"></p>
+<strong id="pin"></strong>
+<div id="pair" hidden>
+<button id="arm">选屏并开启自动接听</button>
+<p id="policy">自动接听会切换系统输入并启停 Skydive。请只用自己的手机扫描新码。</p>
+<img id="qr" alt="一次性配对二维码">
+<p>同一 Wi-Fi 下用手机扫码<br>5 分钟有效 · 仅可拨打一次</p>
+<button class="soft" id="copy">复制邀请</button><button class="soft" id="refresh">换码</button>
+<button class="soft" id="shutdown">关闭服务</button>
+</div>
+<video id="screen" playsinline autoplay muted hidden></video>
+<div id="route" hidden>
+<p id="micStatus"></p>
+<a id="driver" href="https://existential.audio/blackhole/" target="_blank" rel="noopener noreferrer" hidden>从官网安装 BlackHole 2ch</a>
+<button class="soft" id="checkMic">重新检查</button>
+<br>
+<select id="sink"><option value="">仅看画面 · 不播放语音</option></select>
+<button class="soft" id="devices">检测声卡</button>
+<div id="switchInput" hidden>
+<label><input type="checkbox" id="automatic"> 接听时将全系统输入切到 BlackHole 2ch</label>
+<p>挂断会恢复原麦克风。请先静音 Skydive，以免继续收听环境声。</p>
+</div>
+</div>
+<div id="controls">
+<button id="dial" hidden>拨打 Mac</button>
+<button id="accept" hidden>接听并选屏</button>
+<button id="talk" hidden>按住说话</button>
+<button id="full" class="soft" hidden>放大</button>
+<button id="end" hidden>挂断</button>
+</div>
+<p id="info"></p>
+</section>
+</main>
+<footer>LAN　 /　 WebRTC　　 ·　　 不录制音视频</footer>
+<script type="module" src="/app.js"></script></body></html>

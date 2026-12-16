@@ -1,0 +1,13 @@
+.check/
+.local/
+node_modules/
+.DS_Store
+*.key
+*.pem
+VideoCallYourPC-*.zip
+
+.env
+.env.*
+*.log
+*.wav
+*.pkg
