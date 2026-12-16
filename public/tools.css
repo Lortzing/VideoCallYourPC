@@ -1,0 +1,114 @@
+[hidden]{display:none!important}
+#toolbox,#viewDrawing,#orb{
+ --mint:#79f5c2;--muted:#aec6c6;--ink:#101e24;--rim:#36484f;
+ font:14px/1.5 "PingFang SC","Heiti SC",sans-serif;color:#f3faf7;
+ background:#13232a;border:1px solid var(--rim);border-radius:22px;
+ box-shadow:0 18px 58px #0008,0 2px 10px #0003;overflow:hidden
+}
+#orb,#toolbox{position:fixed;z-index:20;right:24px;bottom:26px;margin:0}
+#orb{
+ width:64px;height:64px;padding:14px;border:3px solid #d5ffef;border-radius:50%;
+ background:radial-gradient(circle at 35% 12%,#c4ffe8,#75f3c6 56%,#42c7a1);color:#113736;
+ touch-action:none;user-select:none;cursor:grab;box-shadow:0 4px 25px #0006,0 0 0 5px #0d2425a8
+}
+#orb:active{cursor:grabbing}
+#orb.live{box-shadow:0 5px 25px #0008,0 0 0 6px #64eeb54f}
+#orb svg,#toolbox svg{display:block;fill:none;stroke:currentColor;stroke-linejoin:round;stroke-linecap:round;stroke-width:2;pointer-events:none}
+#orb svg{width:100%;stroke-width:2.6}
+#toolbox{
+ width:min(476px,calc(100vw - 20px));max-height:calc(100dvh - 20px);
+ display:flex;flex-direction:column;text-align:left;z-index:21;animation:arrive .14s ease-out
+}
+@keyframes arrive{from{opacity:.4;transform:translateY(5px)}}
+@media(prefers-reduced-motion:reduce){#toolbox{animation:none}}
+.toolHead,.toolFoot,#toolbox .bar{display:flex;align-items:center;gap:6px;justify-content:space-between}
+.toolHead{padding:14px 17px 10px;gap:12px}
+.toolHead b{font-size:17px;letter-spacing:.04em}
+#toolState{color:var(--muted);margin-right:auto;font-size:13px}
+#toolState::before{content:"";display:inline-block;width:7px;height:7px;background:currentColor;border-radius:50%;margin-right:6px}
+#toolState.live{color:var(--mint)}
+#toolbox button,#closeDrawing{
+ display:inline-flex;justify-content:center;align-items:center;
+ font:600 14px/1.25 "PingFang SC","Heiti SC",sans-serif;
+ padding:10px 13px;margin:0;color:#f0f8f8;background:#24373e;border-radius:11px
+}
+#toolbox button:disabled{cursor:default;opacity:.4}
+#toolbox button:hover:enabled,#closeDrawing:hover{filter:brightness(1.18)}
+:is(#toolbox,#viewDrawing,#orb) :focus-visible,#orb:focus-visible{outline:2px solid #ffe48b;outline-offset:2px}
+#toolbox #fold{width:32px;height:32px;border-radius:50%;font:22px/1 sans-serif;color:var(--muted)}
+#toolbox nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:4px 15px 14px}
+#toolbox nav button{display:flex;flex-direction:column;gap:7px;padding:11px 0;max-width:none;white-space:nowrap}
+#toolbox nav svg{height:23px;width:23px;stroke-width:1.75}
+#toolbox #ring{background:#443c29;color:#ffda85}
+#toolbox #toolEnd{background:#482b32;color:#ff989e}
+#toolbox [aria-pressed=true],#toolbox nav [aria-expanded=true],#toolbox :is(#speak,#sendBoard,#createTask button){background:var(--mint);color:#0c332b}
+#toolbox #delivery{color:#9ff3ce;margin:0;padding:0 15px 10px;line-height:1.4;letter-spacing:0}
+#toolbox #delivery:empty{display:none}
+.toolBody{border-top:1px solid var(--rim);overflow:auto;overscroll-behavior:contain;padding:14px 16px 16px;min-height:0}
+#toolbox #toolEmpty{color:var(--muted);margin:0;font-size:13px;line-height:1.7}
+#toolbox .bar{justify-content:start;flex-wrap:wrap}
+#toolbox .bar button{padding:8px 11px;font-size:13px}
+#toolbox #pens button{flex:1;padding:9px 1px}
+.toolFoot{margin-top:10px;gap:12px;color:var(--muted);font-size:12px}
+.toolFoot button{flex-shrink:0}
+#toolbox #palette{gap:10px;margin-left:3px}
+#toolbox #palette button{height:23px;width:23px;border-radius:50%;padding:0;border:1px solid #ffffff80}
+#palette button[aria-pressed=true]{outline:2px solid white;outline-offset:2px}
+#toolbox #weights button{padding:7px 10px}
+#paper,#drawing{display:block;width:100%;height:auto;aspect-ratio:3/2;background:#fffefa;border-radius:10px}
+#paper{margin:11px 0 8px;cursor:crosshair;touch-action:none;user-select:none;box-shadow:0 0 0 1px #fff2}
+#toolbox #history button{background:transparent;color:var(--muted);padding:6px 5px}
+#toolbox #clearBoard{margin-left:auto}
+#toolbox #words{margin-top:8px;resize:vertical}
+#toolbox #taskBox :is(p,label){margin:8px 0}
+#toolbox #taskBox :is(label,select){display:block;width:100%;max-width:none}
+#toolbox #taskBox select{margin:5px 0}
+#toolbox #taskBox button{margin:2px 4px 2px 0}
+#toolbox #tasks{border:0;max-width:none;margin:0}
+#toolbox #tasks>summary{display:none}
+#toolbox #deskStatus{color:var(--mint);margin:0}
+#createTask #plan{color:#9af5d4;font-size:13px;font-variant-numeric:tabular-nums}
+#createTask #modeHint{font-size:13px;line-height:1.55}
+#dispatchBar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:#aed1c8;font-size:13px}
+#dispatchBar button{flex:none}
+#taskBox #createTask{margin-top:6px;padding:10px 14px}
+#scheduleTabs{display:grid;grid-template-columns:1fr 1fr 1.45fr;gap:3px;padding:4px;border-radius:13px;background:#102328}
+:is(#workspace,#toolbox #taskBox) #scheduleTabs button{margin:0;padding:8px 3px;border-radius:10px;font-size:13px;white-space:nowrap;background:transparent;color:#c2d7d7}
+:is(#workspace,#toolbox #taskBox) #scheduleTabs button[aria-pressed=true]{background:var(--mint,#79f5c2);color:#0c332b}
+#createTask .scheduleRow label:has(#cron){flex:2.3}
+#createTask input[type=datetime-local]{color-scheme:dark}
+#createTask #cron{font-family:ui-monospace,monospace;letter-spacing:.03em}
+#createTask #cronHelp{font-size:12px;color:#a9bdbc;line-height:1.4}
+#createTask #plan.invalid{color:#ffc090}
+#createTask input[aria-invalid=true]{border-color:#ffad83}
+#cronExamples{display:flex;gap:6px;flex-wrap:wrap}
+:is(#workspace,#toolbox #taskBox) #cronExamples button{font-size:12px;padding:6px 10px;margin:0;color:#cbe8e0;background:#2a4148}
+#toolbox #taskBox #createTask label{margin:5px 0}
+#toolbox #taskBox #createTask :is(input,select,textarea){margin:3px 0;padding:8px;font-size:14px}
+#toolbox #taskBox #createSubmit{width:100%;margin:0}
+#taskAlerts textarea{min-height:72px}
+#taskAlerts .entry{border:1px solid #ffc76d;background:#423520;color:#fff0ce}
+#taskAlerts p,#taskList p{white-space:pre-wrap}
+#tasksTab.unread{position:relative}
+#tasksTab.unread::after,#orb.unread::after{content:"";position:absolute;top:5px;right:6px;background:#ffbc52;width:11px;height:11px;border-radius:100%;border:2px solid #182628}
+#taskBox .line label{min-width:0}
+#viewDrawing{width:min(98vw,1000px);padding:0 12px 12px;text-align:center;max-height:96dvh}
+#viewDrawing::backdrop{background:#061014c9}
+#viewDrawing .toolHead{padding:12px 3px}
+#drawingScroll{overflow:auto;max-height:calc(95dvh - 148px);border-radius:10px}
+#drawing.enlarged{width:220%}
+#zoomDrawing{margin:12px 0 0}
+body.native{display:block;background:#13232a}
+body.native>:not(#toolbox){display:none!important}
+body.native #toolbox{inset:0;width:100%;max-height:100dvh;box-shadow:none;border:none;border-radius:0}
+@media(max-width:395px){
+ #toolbox nav{gap:4px;padding-inline:9px}
+ #toolbox nav button{font-size:12px}
+ .toolBody{padding-inline:10px}
+ #toolbox #weights{gap:2px}
+ #toolbox #weights button{padding:6px}
+ #toolbox #palette{gap:7px}
+}
+#orb.companion{width:42px;height:42px;padding:8px;border-width:1px;border-radius:13px;background:#1a3237;color:var(--mint);box-shadow:0 4px 12px #0004}
+#boardBox>.toolFoot:last-child{position:sticky;bottom:-16px;background:var(--ink);border-radius:10px;padding-left:8px}
+#autoState{overflow-wrap:anywhere}

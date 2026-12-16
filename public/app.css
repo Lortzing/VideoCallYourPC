@@ -9,17 +9,20 @@ button,select{font:600 15px system-ui;cursor:pointer;border:0;background:#77f1bd
 select,.soft{color:white;background:#29393f;font-size:14px;padding:11px 16px}
 #route{margin:15px auto}#end{background:#ff7779;color:#330e14}
 #talk{touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}#talk.active{background:white;box-shadow:0 0 0 6px #77f1bd66}
-video{background:#000;width:100%;max-height:63dvh;border-radius:14px}
-body:has(video:not([hidden])) section{width:96vw;padding:6px}
-body:has(video:not([hidden])) :is(header,footer,h1,#hint){display:none}
+#viewer :is(video,canvas){background:#000;width:100%;max-height:63dvh;object-fit:contain;border-radius:14px}
+body:has(#viewer:not([hidden])) section{width:96vw;padding:6px}
+body:has(#viewer:not([hidden])) #saved{display:none}
+body:has(#viewer:not([hidden])) :is(header,footer,h1,#hint){display:none}
 #info:empty{display:none}button:disabled{opacity:.45}footer{justify-content:center}
 a,label{font-size:14px;color:#75ecc4}
 details{color:#a5bdbb;font-size:13px;margin:12px auto;max-width:420px}
 summary{cursor:pointer}code{overflow-wrap:anywhere}
+#diagnostics{max-width:560px;text-align:left}
+#report{max-height:35vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 monospace}
 #viewer{width:100%;overflow:auto;overscroll-behavior:contain;border-radius:12px;margin:10px auto}
-#viewer video{display:block}
+#viewer :not([hidden]){display:block}
 #viewer.zoom{max-height:62dvh}
-#viewer.zoom video{width:220%;max-height:none}
+#viewer.zoom :is(video,canvas){width:220%;max-height:none}
 body:has(#viewer:not([hidden])) main{padding:4px}
 body:has(#viewer:not([hidden])) strong{display:none}
 @media (max-width:480px){
@@ -30,7 +33,31 @@ body:has(#viewer:not([hidden])) strong{display:none}
 @media (orientation:landscape) and (max-height:520px){
  body:has(#viewer:not([hidden])) section{display:grid;grid-template-columns:minmax(0,1fr) 132px;align-items:center;width:94vw}
  #viewer,#viewer.zoom{grid-column:1;grid-row:1/3;max-height:90dvh;margin:0}
- #viewer:not(.zoom) video{max-height:90dvh}
+ #viewer:not(.zoom) :is(video,canvas){max-height:90dvh}
  body:has(#viewer:not([hidden])) #info{display:none}
  #controls button{padding:11px 15px}
 }
+#workspace,#saved,#received{max-width:520px;margin:18px auto 0}
+#workspace details,#saved details{max-width:none;text-align:left;border-top:1px solid #ffffff1c;padding-top:15px}
+#workspace summary,#saved summary{font-size:16px;color:white;font-weight:600}
+#workspace summary span{float:right;color:#77f1bd;font-size:13px}
+#workspace p,#saved p{margin:10px 0;max-width:none}
+#workspace button,#saved .soft{padding:10px 14px;font-size:14px}
+#workspace label{display:block;margin-top:10px}
+input:not([type=checkbox]),textarea,#workspace select{display:block;width:100%;max-width:none;min-width:0;color:white;background:#0a161b;border:1px solid #3e555b;border-radius:12px;margin:6px auto;padding:11px;font:16px system-ui}
+input[type=checkbox]{accent-color:#77f1bd}
+#label{max-width:340px}
+.line{display:flex;gap:10px;align-items:center}
+.line label,.line input{flex:1;min-width:0}
+.line button{flex:none}
+.entry,#createTask,#received{padding:15px;background:#ffffff08;border-radius:16px;margin-top:12px;overflow-wrap:anywhere}
+.entry b{display:block}
+#replyText,#inbox p{white-space:pre-wrap}
+#received p{color:white;font-size:17px;margin:0 auto}
+#deskStatus:empty{display:none}
+#workspace .danger{color:#ffacad}
+@media (orientation:landscape) and (max-height:520px){
+ body:has(#viewer:not([hidden])) #received{grid-column:1/-1}
+ body:has(#viewer:not([hidden])) #controls{grid-column:2}
+}
+#level{width:70px;vertical-align:middle;accent-color:#77f1bd}

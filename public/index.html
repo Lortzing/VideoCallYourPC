@@ -3,6 +3,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>VideoCallYourPC · 拨给我的 Mac</title>
 <link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/tools.css">
 <body>
 <header><b>◩　VideoCallYourPC</b><span id="role"></span></header>
 <main>
@@ -11,16 +12,20 @@
 <h1 id="title">我的 Mac</h1>
 <p id="hint"></p>
 <strong id="pin"></strong>
+<div id="join" hidden><label><input type="checkbox" id="remember"> 请求 Mac 记住这台手机 30 天</label></div>
 <div id="pair" hidden>
 <button id="arm">选屏并开启自动接听</button>
 <p id="policy">自动接听会切换系统输入并启停 Skydive。请只用自己的手机扫描新码。</p>
 <img id="qr" alt="一次性配对二维码">
-<p>同一 Wi-Fi 下用手机扫码 · <span id="expiry"></span> · 仅一次</p>
+<p>同一私网下用手机扫码 · <span id="expiry"></span> · 仅一次</p>
 <details><summary id="endpoint"></summary><p>若手机提示证书不受信任，请先核对地址和 SHA-256 指纹。不要将邀请码或二维码分享给他人。</p><code id="fingerprint"></code></details>
 <button class="soft" id="copy">复制邀请</button><button class="soft" id="refresh">换码</button>
 <button class="soft" id="shutdown">关闭服务</button>
 </div>
-<div id="viewer" hidden><video id="screen" playsinline autoplay muted hidden></video></div>
+<div id="viewer" hidden>
+<video id="screen" playsinline autoplay muted hidden></video>
+<canvas id="preview" aria-label="局域网备用画面" hidden></canvas>
+</div>
 <div id="route" hidden>
 <p id="micStatus"></p>
 <a id="driver" href="https://existential.audio/blackhole/" target="_blank" rel="noopener noreferrer" hidden>从官网安装 BlackHole 2ch</a>
@@ -28,21 +33,135 @@
 <br>
 <select id="sink"><option value="">仅看画面 · 不播放语音</option></select>
 <button class="soft" id="devices">检测声卡</button>
+<p>手动接听且仅看画面时，直连未出画面会尝试局域网 HTTPS 低帧率传输。</p>
+<label id="returnOption"><input type="checkbox" id="returnAudio"> 回传所选共享源的声音</label>
+<p>仅本次手动接听。选择系统音频可能包含其他应用和通话声音，建议佩戴耳机。浏览器没有提供音轨时会提示。</p>
 <div id="switchInput" hidden>
 <label><input type="checkbox" id="automatic"> 接听时将全系统输入切到 BlackHole 2ch</label>
 <p>挂断会恢复原麦克风。请先静音 Skydive，以免继续收听环境声。</p>
 </div>
 </div>
+<div id="approval" hidden>
+<label><input id="approve" type="checkbox"> 我已核对号码，允许这台手机免扫码重拨 30 天</label>
+<input id="label" maxlength="32" placeholder="设备名称，例如我的手机" aria-label="设备名称">
+</div>
 <div id="controls">
 <button id="dial" hidden>拨打 Mac</button>
 <button id="accept" hidden>接听并选屏</button>
+<meter id="level" hidden min="0" max="100" aria-label="麦克风音量"></meter>
 <button id="talk" hidden>按住说话</button>
+<button id="listen" class="soft" hidden>播放声音</button>
 <button id="full" class="soft" hidden>放大</button>
 <button id="resume" class="soft" hidden>播放画面</button>
+<button id="openDrawing" class="soft" hidden>查看画板</button>
 <button id="end" hidden>挂断</button>
 </div>
+<p id="autoState" role="status" hidden></p>
 <p id="info"></p>
+<div id="received" hidden aria-live="polite"><p id="replyText"></p><button class="soft" id="replay">重新播放</button></div>
+<div id="saved" hidden>
+<button id="redial" hidden>重新呼叫我的 Mac</button>
+<details id="mail"><summary id="identity">我的 Mac</summary><div id="inbox"></div>
+<button id="forget" class="soft">忘记这台 Mac</button></details>
+</div>
+<div id="workspace" hidden>
+<details id="trusted">
+<summary>可信手机 <span id="deviceCount"></span></summary>
+<p>每台手机可单独开启自动接听。启用后，免扫码来电会直接看到整个主屏幕，首帧显示后打开 Skydive。待机时不采集。授权持续至设备到期或你关闭此功能。</p>
+<button class="soft" id="displayAccess">检查并申请主屏录制授权</button>
+<p>原生主屏采集使用 macOS 录屏权限，与 Chrome 选屏分开。启用语音前请先检测声卡并选定播放设备，外放时周围的人也能听见。不会切换系统输入。</p>
+<p>未开启自动接听时，已记住的手机仍需手动接听。授权仅适用于当前浏览器和主机地址。</p>
+<div id="deviceList"></div>
+<div id="window" hidden>
+<label>自动接听有效期 <select id="duration"><option value="5">5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option></select></label>
+<p>在下方选择一台手机，预先选屏并允许它在有效期内直接接通一次。沿用上面的播放设备，不切换系统输入，不启动 Skydive，不回传共享源声音。</p>
+<div id="targets"></div>
+</div>
+</details>
+<details id="tasks">
+<summary>任务中心 <span id="taskCount"></span></summary>
+<div id="dispatchBar"><span id="dispatchState"></span><button type="button" class="soft" id="inspectSky" hidden>检查输入框</button><button type="button" class="soft" id="dispatchSwitch" hidden>本次启用</button></div>
+<p id="inspection" role="status" hidden></p>
+<div id="taskAlerts" aria-live="polite"></div>
+<form id="createTask">
+<label>交给 Skydive 的提示词<textarea name="prompt" required rows="3" maxlength="1800" placeholder="填写每次到点要执行的指令"></textarea></label>
+<div id="scheduleTabs" role="group" aria-label="触发方式">
+<button type="button" data-schedule="period" aria-pressed="true">周期</button>
+<button type="button" data-schedule="timed" aria-pressed="false">定时</button>
+<button type="button" data-schedule="cron" aria-pressed="false">高级 · Cron</button>
+</div>
+<div class="line scheduleRow">
+<label>间隔（分钟）<input name="minutes" type="number" min="1" max="1440" required value="5" aria-describedby="plan"></label>
+<label hidden>执行时间（Mac 本地）<input name="at" type="datetime-local" required disabled aria-describedby="plan"></label>
+<label hidden>Cron 表达式<input id="cron" name="cron" type="text" required disabled maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="cronHelp plan" value="*/5 * * * *"></label>
+<label>执行次数<input name="limit" type="number" min="1" max="100" value="1" required></label>
+</div>
+<div id="advancedSchedule" hidden>
+<p id="cronHelp">分　时　日　月　星期　·　Mac 本地时间</p>
+<div id="cronExamples" role="group" aria-label="填入 Cron 示例">
+<button type="button" data-cron="*/5 * * * *" class="soft">每 5 分钟</button>
+<button type="button" data-cron="0 * * * *" class="soft">每小时整点</button>
+<button type="button" data-cron="0 9 * * 1-5" class="soft">工作日 9 点</button>
+</div>
+</div>
+<p id="plan" aria-live="polite"></p>
+<label>任务名称（选填）<input name="name" maxlength="60" placeholder="留空即可"></label>
+<p id="modeHint"></p>
+<button id="createSubmit" type="submit" disabled>确认并创建</button>
+</form>
+<div id="taskList"></div>
+</details>
+<p id="deskStatus" role="status"></p>
+</div>
+<details id="diagnostics" hidden>
+<summary>连接诊断 · 当前或最近一次通话</summary>
+<p id="outcome"></p>
+<pre id="report"></pre>
+</details>
 </section>
 </main>
-<footer>LAN　 /　 WebRTC　　 ·　　 不录制音视频</footer>
+<footer>私网　 /　 WebRTC　　 ·　　 不录制音视频</footer>
+<button hidden id="orb" aria-controls="toolbox" aria-expanded="false" aria-label="通话悬浮球" title="通话悬浮球 · 点击展开，拖动移位">
+ <svg viewBox="0 0 36 36" aria-hidden="true"><path d="M8 5h20a5 5 0 0 1 5 5v12a5 5 0 0 1-5 5H17l-9 6v-6a5 5 0 0 1-5-5V10a5 5 0 0 1 5-5Z"/><path d="M10 16h1m6 0h2m6 0h1"/></svg>
+</button>
+<aside hidden id="toolbox" aria-label="通话助手">
+ <div class="toolHead">
+  <b>通话助手</b><span id="toolState">待机</span><button id="fold" aria-label="收起悬浮球" title="收起">×</button>
+ </div>
+ <nav aria-label="通话操作">
+  <button id="ring" disabled><svg viewBox="0 0 24 24"><path d="M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3zM10 20q2 3 4 0M12 3V1"/></svg>响铃</button>
+  <button id="voiceTab" aria-controls="voiceBox" disabled><svg viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4"/></svg>语音回复</button>
+  <button id="boardTab" aria-controls="boardBox" disabled><svg viewBox="0 0 24 24"><path d="M13 5H5Q3 5 3 7v12a2 2 0 0 0 2 2h12q2 0 2-2v-6M8 16l1-4L19 2l3 3-10 10zM16 5l3 3"/></svg>画板回复</button>
+  <button id="tasksTab" aria-controls="taskBox"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8.5"/><path d="M12 8v5l3 2M5 2 2 5M19 2l3 3"/></svg>定时任务</button>
+  <button id="toolEnd" disabled><svg viewBox="0 0 24 24"><path d="M2 15q-1-1 0-3 10-9 20 0 1 2 0 3l-2 2-5-2v-3q-3-1-6 0v3l-5 2z"/></svg>挂断</button>
+ </nav>
+ <p id="delivery" role="status"></p>
+ <div class="toolBody">
+  <p id="toolEmpty">通话接通后可响铃、发送语音和画板。待机时可管理定时任务。</p>
+  <div id="voiceBox" hidden>
+   <label for="words">手机朗读的文字</label>
+   <textarea id="words" aria-label="语音回复内容" placeholder="输入要让手机读出的回复…" rows="4" maxlength="300"></textarea>
+   <div class="toolFoot"><span id="wordCount">0 / 300</span><button id="speak">发送语音</button></div>
+  </div>
+  <div id="boardBox" hidden>
+   <div class="bar" id="pens" role="group" aria-label="绘图工具">
+    <button value="pen">画笔</button><button value="arrow">箭头</button><button value="box">方框</button><button value="text">文字</button><button value="erase">橡皮</button>
+   </div>
+   <div class="toolFoot">
+    <div class="bar" id="palette" role="group" aria-label="颜色"></div>
+    <div class="bar" id="weights" role="group" aria-label="笔画粗细"><button value="5">细</button><button value="10">中</button><button value="18">粗</button></div>
+   </div>
+   <input hidden id="annotation" maxlength="60" aria-label="标注文字" placeholder="输入标注文字，再点击画板放置">
+   <canvas id="paper" width="1080" height="720" aria-label="绘图区域"></canvas>
+   <div class="bar" id="history"><button id="undo">↶ 撤销</button><button id="redo">↷ 重做</button><button id="clearBoard">清空</button></div>
+   <div class="toolFoot"><span id="boardHint" role="status"></span><button id="sendBoard">发送画板</button></div>
+  </div>
+  <div id="taskBox" hidden></div>
+ </div>
+</aside>
+<dialog id="viewDrawing" aria-label="画板回复">
+ <div class="toolHead"><b>画板回复</b><button id="closeDrawing">关闭画板</button></div>
+ <div id="drawingScroll"><canvas id="drawing" width="1080" height="720"></canvas></div>
+ <button id="zoomDrawing" class="soft">放大画板</button>
+</dialog>
 <script type="module" src="/app.js"></script></body></html>

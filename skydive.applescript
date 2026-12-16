@@ -10,6 +10,7 @@ on run argv
    set sessionMenu to a reference to menu 1 of menu bar item "Session" of menu bar 1
    if starting then
     if not (exists menu item "Start Voice" of sessionMenu) then return "busy"
+    log "VCPC_START_ATTEMPT"
     click menu item "Start Voice" of sessionMenu
    else
     if exists menu item "Stop Voice" of sessionMenu then click menu item "Stop Voice" of sessionMenu
