@@ -44,3 +44,4 @@
 - test/rtc-apple.sh 的数据通道回归需用 sandbox-exec 限制出站网络，只交换回环候选。禁止移除沙盒或输出 SDK 原始地址。SDK 专用 prflx 兼容分支不得用于远端 SDP、trickle 或信令。
 - Android 传输统计检查用单调时钟，统计必须在两秒内返回。test/rtc-android.sh 同时验证已选中和通过已公布候选恢复两条路径，不需等待真实超时。
 - N05 完整会话描述先用 SignalInput 对原始 message 验签再解析。test/ice-interop.sh 含 Swift 与 Node 对照，test/rtc-apple.sh 的两个 SDK 端点交换已签名的真实 SDP。记录仅允许固定阶段与通过情况，禁止打印签名、密钥和 SDP。
+- test/SDPPartner.swift 与 android/test/SDPPartner.java 是仅供回环测试的跨语言签名伙伴，由 test/rtc-apple.sh 启动。不得将管道中的任何内容写入文件或终端，也不得向生产 App 引入这个测试伙伴。

@@ -7,7 +7,7 @@ import CryptoKit
 private enum Failure: Error { case setup, timeout, description, address, data, stats }
 private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     let gate = DirectRTC()
-    let signaling: SignedDescription
+    let signaling: DescriptionEndpoint
     let gathered = DispatchSemaphore(value:0)
     let opened = DispatchSemaphore(value:0)
     let received = DispatchSemaphore(value:0)
@@ -18,7 +18,7 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
     var remoteCandidates = [String]()
     let constraints = RTCMediaConstraints(mandatoryConstraints:nil,optionalConstraints:nil)
 
-    init(_ factory: RTCPeerConnectionFactory, signaling: SignedDescription) throws {
+    init(_ factory: RTCPeerConnectionFactory, signaling: DescriptionEndpoint) throws {
         self.signaling = signaling
         super.init()
         let config = try DirectRTC.sdkConfiguration()
@@ -114,6 +114,7 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         try gate.description(.local,sdk:filtered)
         let packet = try signaling.send(filtered.sdp)
         let verified = try peer.signaling.receive(packet)
+        guard verified == filtered.sdp else { throw Failure.description }
         let incoming = RTCSessionDescription(type:offer ? .offer : .answer,sdp:verified)
         try peer.gate.description(.remote,sdk:incoming)
         peer.remoteCandidates = verified.components(separatedBy:"\r\n")
@@ -159,15 +160,18 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
             bytes.map { String(format:"%02x",$0) }.joined()
         }
         let deadline = UInt64(Date().timeIntervalSince1970 * 1000) + 30000
-        func endpoint(_ role: SignalInput.Role, _ key: P256.Signing.PrivateKey) throws -> Peer {
-            let signaling = try SignedDescription(role:role,
-                mac:DeviceKeyPublic(x963:mac.publicKey.x963Representation)!,
-                phone:DeviceKeyPublic(x963:phone.publicKey.x963Representation)!,
-                session:session,expiresAt:deadline,
-                signer:{ try key.signature(for:$0).derRepresentation })
-            return try Peer(factory,signaling:signaling)
+        let macPublic = DeviceKeyPublic(x963:mac.publicKey.x963Representation)!
+        let java = CommandLine.arguments.dropFirst().first.map { SDPPartner(classes:$0) }
+        let phonePublic = try java?.start(mac:macPublic,session:session,deadline:deadline)
+            ?? DeviceKeyPublic(x963:phone.publicKey.x963Representation)!
+        func signer(_ role: SignalInput.Role, _ key: P256.Signing.PrivateKey) throws -> SignedDescription {
+            try SignedDescription(role:role,mac:macPublic,phone:phonePublic,
+                session:session,expiresAt:deadline,signer:{ try key.signature(for:$0).derRepresentation })
         }
-        let a = try endpoint(.mac,mac), b = try endpoint(.phone,phone)
+        let a = try Peer(factory,signaling:signer(.mac,mac))
+        let phoneSigner: DescriptionEndpoint
+        if let java { phoneSigner = java } else { phoneSigner = try signer(.phone,phone) }
+        let b = try Peer(factory,signaling:phoneSigner)
         defer { a.close(); b.close() }
         guard let channel = a.connection.dataChannel(forLabel:"synthetic",configuration:RTCDataChannelConfiguration())
         else { throw Failure.setup }
@@ -181,6 +185,7 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         try a.send(bytes,to:b)
         try b.send(Data(bytes.reversed()),to:a)
         try a.verify(); try b.verify()
+        print(java == nil ? "Swift signaling" : "Swift/JVM signaling")
         print("Two-way WebRTC loopback: 16 KiB each direction passed")
     }
 }

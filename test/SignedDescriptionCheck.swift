@@ -35,7 +35,13 @@ import CryptoKit
                      Data(String(decoding:packet.message,as:UTF8.self).replacingOccurrences(of:"host",with:"relay").utf8)] {
             let input = try SignalInput.encode(role:.mac,mac:a,phone:b,session:id,expiresAt:31000,message:body)
             let invalid = SignedDescription.Packet(message:body,signature:try mac.signature(for:input).derRepresentation)
-            reject { try receiver.receive(invalid) }
+            if String(decoding:body,as:UTF8.self).contains("typ relay") {
+                let blocked = try endpoint(.phone)
+                reject { try blocked.receive(invalid) }
+                reject { try blocked.receive(packet) }
+            } else {
+                reject { try receiver.receive(invalid) }
+            }
         }
         let accepted = try receiver.receive(packet)
         precondition(accepted == sdp)

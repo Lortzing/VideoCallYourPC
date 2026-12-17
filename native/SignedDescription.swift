@@ -85,9 +85,14 @@ final class SignedDescription {
         guard (8...72).contains(packet.signature.count) else { throw Failure.authentication }
         let bytes = try input(packet.message,from:role == .mac ? .phone : .mac)
         guard (role == .mac ? phone : mac).verify(packet.signature,for:bytes) else { throw Failure.authentication }
-        guard let object = try? JSONSerialization.jsonObject(with:packet.message) as? [String:Any],
-              let sdp = object["sdp"] as? String, try encode(sdp) == packet.message else { throw Failure.invalid }
-        try advance(expected)
-        return sdp
+        do {
+            guard let object = try? JSONSerialization.jsonObject(with:packet.message) as? [String:Any],
+                  let sdp = object["sdp"] as? String, try encode(sdp) == packet.message else { throw Failure.invalid }
+            try advance(expected)
+            return sdp
+        } catch let error as DirectICEError {
+            step = .closed
+            throw error
+        }
     }
 }

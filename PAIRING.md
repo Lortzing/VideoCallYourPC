@@ -56,3 +56,5 @@ direct/presence.js 的 macDirectory 由本地可信记录管理方持有。只�
 N05 回环当前使用完整 SDP。手机发起呼叫后，约定由 Mac 提供 offer、手机提供 answer。每个角色只发一份描述，序号各自从 1 开始，暂不混入增量候选。每个实例只服务一个短期会话，重拨或 ICE 重启时分配全新会话。会话标识使用信令生成的 64 位小写十六进制串，expiresAt 为 Unix 毫秒，剩余有效期必须大于 0 且不超过 30000 毫秒。检测到时钟回退或到期后永久拒绝。
 
 签名使用 SignalInput 的 vcdirect/1 编码，message 是精确 UTF-8 字节，格式为 `{"sdp":"…","seq":1,"session":"…","type":"description"}`。字段按示例顺序，最短 JSON，不加空格。SDP 仅可打印 ASCII 和 CR、LF，双引号、反斜杠、CR、LF 按 JSON 转义，斜线不转义。验签使用收到的原始字节，然后解析并核对规范编码。协议、双方公钥、角色、会话、期限从可信会话上下文固定，接收端不可根据来包自行选择。拒绝未认证输入不能推进握手，重复收发同一步拒绝。通过验证后才可向 WebRTC 提交对应类型的远端描述。必须另外检查设备信任、接听授权、实际选中对和 DTLS。
+
+test/rtc-apple.sh 依次运行两组签名协商。第一组双方用 Swift，第二组 Mac 用 Swift、手机签名逻辑用 Android Java。后者用匿名管道和临时软件密钥，手机端先拒绝被篡改的请求，再验签合法请求并拒绝重放。手机角色将本地 WebRTC 引擎产生的应答交给 Java 签名，Swift 验证后设置远端描述。管道不传输数据通道载荷。两组的 ICE、DTLS 与 SCTP 引擎均使用 macOS WebRTC SDK，不能据此认定 Android JNI 已经互通。
