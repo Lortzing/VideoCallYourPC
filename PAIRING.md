@@ -1,0 +1,52 @@
+# P04 原生配对接口 · vcdirect-pairing/2
+
+仅限首次配对，现有 VC1 单次邀请保持独立。规范实现见 [direct/pairing.js](direct/pairing.js)。不允许版本回退。此时仍为待集成原型。
+
+## 消息和验证
+
+字段编码 field(x) 为四字节无符号大端字节数后跟原始字节，字符串用严格 UTF-8。完整原生消息为 signingInput 后接 field(signature)，总长上限 1024 字节。读取时先检查长度与剩余字节数，拒绝尾随、截断或不合法组合。传输或测试流在每条消息外再套一层 field。不要把任意输入中的公钥直接当作已信任身份。
+
+- signingInput 依次为 field 包装的 vcdirect-pair/2、vcdirect-pairing/2、pairing、role、step、key、commitment、可选 nonce、previous。
+- pairing 是每轮新生成的唯一非空 ID，最多 128 字节。角色为 mac、phone。key 为合法 P256 未压缩 X9.63 公钥 65 字节，signature 为 SHA256withECDSA 的 DER 签名 8–72 字节。commitment、nonce、previous 都是 32 字节。
+- Mac invite → 手机 offer → Mac answer → 手机 reveal。只有 answer、reveal 包含 nonce。先验签再改变状态，验证 key、角色、轮次、承诺与前序哈希。双方签名均需验证，完整公式按参考实现 pairingCommitment、pairingTranscript、pairingCheckCode。特别注意链头是 SHA256(field(旧头) || field(signingInput))，不包含随机签名字节。
+- 两端各自核对六位码并显式确认。两条 accept 可交叉发送，previous 必须等于 reveal 完成时的固定链头。接受后不再推进链头。只有已绑定的对端可用本轮有效链头签署 reject。保存前收到有效拒绝立即取消，身份取出后走独立撤销流程。拒绝、超时、时钟回退、消费后均不能恢复本轮。
+- 任一侧未确认不得保存，核对码不入网、不落盘、不入日志。成功后仅返回待保存的对端公钥和指纹，默认手动接听。配对不自动开启共享。
+
+## 合成互通测试
+
+node test/pairing-vectors.js 只通过管道传给测试进程，不重定向到文件或终端。每次生成三组不同的临时密钥和握手，使用 ASCII、非 ASCII、128 字节上限三种 ID。每组连续八个 field，依次为 invite、offer、answer、reveal、Mac accept、手机 accept 的完整原生消息，随后为最终链头和六位 ASCII 核对码。测试必须独立解码、验签、重编码并逐字节核对，重新计算承诺、链头与核对码。测试只报告汇总，禁止打印字节、邀请和核对码。
+
+运行 test/pairing-wire.sh 可将同一批向量送给 Swift 和 Java，任一侧失败则联合测试失败。字节层的验签只能确认签名与消息内公钥匹配。身份、状态、顺序和有效期由握手状态机验证。
+
+## 直连传输试验
+
+test/live-pair.sh 在本地管道连接 Swift Mac 角色和 Java 手机角色。合成测试通过独立测试通道比对核对码的摘要，实际协议不得发送核对码或其摘要。先覆盖拒绝，再覆盖交叉确认、保存、重新打开、双向验签和撤销。测试密钥在内存生成，重开的是记录文件。
+
+独立配对传输使用 VCP2|地址|Base64(32 字节随机一次性传输密钥)。密钥只用于进入首次配对通道，不授予设备信任、自动接听或访问屏幕。保留 VC1 临时通话原有路径。端口默认 TCP 18945，测试只允许回环随机端口。仅在显式创建配对邀请时监听，两分钟超时或首个连接后停止监听。沿用 VC1 已验证的加密分帧和随机挑战，但从首帧开始隔离密钥。首先 HKDF-SHA256(input=传输密钥, salt=32 字节全零, info=UTF8("VideoCallYourPC/pair/2/bootstrap"), length=32)，挑战成功后以该派生密钥做输入、挑战拼接为 salt、UTF8("VideoCallYourPC/pair/2/session") 为 info 派生 32 字节会话密钥。序号连续，不重置。每条加密帧明文恰为一条完整 PairingWire 消息，最大 1024 字节，使用已有密文长度头，不叠加明文长度头。通道只提供收发握手，无媒体接口。Mac 先发送签名 invite，手机收到后开始握手。两端确认前不得保存。握手结束必须关闭连接，之后重拨另建新会话。
+
+## 确认后保存与撤销后重配
+
+Swift 通过 TrustedPeerStore.register，Android 通过 PairingRegistration.register 直接消费本轮握手。调用者须串行处理握手事件。双方确认且本端尚未消费时才可保存一次，写入失败需重新握手。两端各自保存，连接中断或单端写入失败时不能承诺另一端也已保存。
+
+设备索引为对端已确认公钥的 SHA-256 小写十六进制指纹。名称只用于显示，地址和配对会话 ID 均不参与设备索引。新设备默认需手动接听。已有撤销记录的设备必须走显式重配，记录层在写入锁内检查「撤销时间 < 本端握手开始时间 ≤ 本端验证完成时间」，时间均为本地 Unix 毫秒。不能沿用原授权。测试用 test/handshake.sh 运行两端状态机与管道联调，test/trusted-peers.sh 覆盖存储时间边界和旧实例。
+
+## 加密通道联调
+
+test/pair-session.sh 在 IPv4 和 IPv6 回环随机端口启动 Swift Mac 角色，通过 PairingSession 驱动 Swift 手机角色和 Android JVM 手机角色。Swift 双端覆盖首次保存、双方撤销、按原公钥显式重配。Swift 与 JVM 覆盖成功、手机拒绝、Mac 输入错码，关闭后重新读取双方设备数量。测试通过独立的内存通道核对两边显示的码，密钥均为临时软件密钥。
+
+Swift 宿主先 listen 或 connect，再调用 PairingSession.run。Android 在工作线程调用 PairingSession.run 建立连接，取消时关闭通道并结束等待确认。两端仅读取已创建的身份，重配须指定原设备公钥。宿主须在过期、取消和退后台时关闭等待确认的界面。测试回调模拟本地决定，实际 App 尚未提供配对入口。此阶段不建立后续通话，不验证公网可达。
+
+## N03 已配对设备在线登记和呼叫
+
+这是内存信令试验。每对设备从可信记录取得已确认的两把公钥。服务端为每个操作签发 32 个随机字节的小写十六进制挑战，作为 session 字段，expiresAt 为签发后 15000 毫秒。使用 SignalInput 与 vcdirect/1 原有签名格式，message 为精确 ASCII 字节 vcdirect-presence/1/ 加下表的操作名，无换行、无 JSON。挑战绑定双方公钥、角色、操作及期限，成功认证后一次消费。收到过期挑战、时钟异常、对端撤销或配对代次变化应拒绝。重配时须废弃旧登记和挑战。
+
+| 角色 | 操作 | 含义 |
+| --- | --- | --- |
+| mac | register | 待机登记或续约，建议每 30 秒一次，90 秒失效 |
+| mac | offline | 停止待机，撤掉在线登记和未接来电 |
+| phone | lookup | 查看这台已配对 Mac 的登记状态 |
+| phone | dial | 请求一个新的短期协商会话 |
+
+原生签名入口从可信记录重新核对目标指纹、公钥和 pairedAtMs，仅加载本机已有密钥。手机不得签发 register 或 offline。客户端不接受任意消息正文。登记不包含地址或媒体，dial 成功仅返回新协商标识和期限，不授予屏幕、语音或任务权限。
+
+direct/presence.js 的 macDirectory 由本地可信记录管理方持有。只向对应设备提供 bind 返回的单对接口，禁止远程请求自行绑定公钥。重新 bind 关闭同一公钥的旧代次，撤销调用 revoke 或 revokeAll。每对最多保留 32 个待验挑战，时间窗口为 0 < expiresAt - now ≤ 15000 毫秒。呼叫获得 30 秒协商名额，挂断、到期、下线、撤销或重配释放。协商期间仅接受 signedSession 规定的签名消息。实际通话的排他占用仍须由 Mac 在授权和媒体层维持。

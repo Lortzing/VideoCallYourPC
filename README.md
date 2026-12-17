@@ -1,5 +1,9 @@
 # VideoCallYourPC · 从手机呼叫自己的 Mac
 
+[项目总计划、待实现需求与验收记录](PROJECT_PLAN.md)
+
+**[原生直连实验版](CROSS_NETWORK.md)** 支持 Mac、iPhone、Android，仅在地址可达时直接共享主屏。无需浏览器，无媒体中继。下文是原有浏览器版本的说明。
+
 手机查看 Mac 实时画面，按住说话，松开静音。Mac 可以发送铃声、语音回复，也可以在选屏时单独开启声音回传。默认手动接听，不记住设备，不启动 Skydive，不回传 Mac 声音。无需 Codex Remote 密钥。
 
 Mac 端需要 Node.js 22+、Google Chrome、OpenSSL 3 和带 swiftc 的 Apple 命令行工具。仅看画面无需 BlackHole。运行应用无需下载 npm 包。

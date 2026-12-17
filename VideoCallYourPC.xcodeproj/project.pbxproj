@@ -1,0 +1,49 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ objectVersion = 77;
+ objects = {
+  A10000000000000000000001 = {isa = PBXProject; buildConfigurationList = A10000000000000000000002; compatibilityVersion = "Xcode 16.0"; developmentRegion = en; knownRegions = (en,Base); mainGroup = A10000000000000000000003; productRefGroup = A10000000000000000000004; projectDirPath = ""; targets = (A10000000000000000000005); };
+  A10000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000006); defaultConfigurationName = Release; };
+  A10000000000000000000003 = {isa = PBXGroup; children = (A10000000000000000000007,A10000000000000000000004); sourceTree = "<group>"; };
+  A10000000000000000000004 = {isa = PBXGroup; children = (A10000000000000000000008); name = Products; sourceTree = "<group>"; };
+  A10000000000000000000005 = {
+   isa = PBXNativeTarget;
+   buildConfigurationList = A10000000000000000000009;
+   buildPhases = (A10000000000000000000010);
+   buildRules = ();
+   dependencies = ();
+   fileSystemSynchronizedGroups = (A10000000000000000000007);
+   name = VideoCallYourPC;
+   productName = VideoCallYourPC;
+   productReference = A10000000000000000000008;
+   productType = "com.apple.product-type.application";
+  };
+  A10000000000000000000006 = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; SWIFT_VERSION = 5.0; }; name = Release; };
+  A10000000000000000000007 = {isa = PBXFileSystemSynchronizedRootGroup; path = native; sourceTree = "<group>"; };
+  A10000000000000000000008 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = VideoCallYourPC.app; sourceTree = BUILT_PRODUCTS_DIR; };
+  A10000000000000000000009 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000011); defaultConfigurationName = Release; };
+  A10000000000000000000010 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+  A10000000000000000000011 = {
+   isa = XCBuildConfiguration;
+   buildSettings = {
+    CODE_SIGN_STYLE = Automatic;
+    GENERATE_INFOPLIST_FILE = YES;
+    INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于与已邀请的设备直接连接";
+    INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+    INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+    PRODUCT_BUNDLE_IDENTIFIER = com.lortzing.VideoCallYourPC;
+    PRODUCT_NAME = VideoCallYourPC;
+    MARKETING_VERSION = 0.4.0;
+    CURRENT_PROJECT_VERSION = 1;
+    SDKROOT = auto;
+    SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";
+    MACOSX_DEPLOYMENT_TARGET = 14.0;
+    IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+    TARGETED_DEVICE_FAMILY = 1;
+   };
+   name = Release;
+  };
+ };
+ rootObject = A10000000000000000000001;
+}

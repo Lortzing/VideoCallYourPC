@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tools=${BUILD_TOOLS:-.local/direct/android-15}
+platform=${ANDROID_JAR:-.local/direct/android-35/android.jar}
+out=.local/rtc/android-test
+aar=.local/rtc/150.7871.10/maven.aar
+mkdir -p "$out/classes" "$out/dex"
+echo "a7fce0bd117e52e7dcf5f89a8a706ff4b7c03fb54f496fb404a03f87b215e343  $aar" | shasum -a 256 -c -
+unzip -p "$aar" classes.jar > "$out/rtc.jar"
+javac --release 8 -Xlint:-options -cp "$out/rtc.jar:$platform" -d "$out/classes" \
+ android/src/{Direct,DirectICE,ICENegotiation}.java rtc/android/DirectRTC.java
+javac --release 8 -Xlint:-options -cp "$out/classes:$out/rtc.jar:$platform" -d "$out/tests" rtc/android/DirectRTCCheck.java
+java -Djdk.net.hosts.file=/dev/null -cp "$out/tests:$out/classes:$out/rtc.jar" com.lortzing.videocall.DirectRTCCheck
+"$tools/d8" --min-api 26 --lib "$platform" --output "$out/dex" "$out/rtc.jar" \
+ "$out"/classes/com/lortzing/videocall/Direct.class "$out"/classes/com/lortzing/videocall/Direct\$*.class \
+ "$out"/classes/com/lortzing/videocall/{DirectICE,ICENegotiation}*.class "$out"/classes/com/lortzing/videocall/DirectRTC.class

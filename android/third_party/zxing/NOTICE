@@ -1,0 +1,7 @@
+ZXing Core 3.5.4
+坐标：com.google.zxing:core:3.5.4
+来源：https://repo1.maven.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar
+Maven Central SHA-1：955fcd6bcd0723ddfb8ee6ed502d5fdf0e9676a9
+SHA-256：71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13
+许可证：Apache-2.0，全文见同目录 LICENSE。
+本应用只在设备本地用该库识别一张图片里的单个二维码，不上传图片，也不调用远端识别服务。

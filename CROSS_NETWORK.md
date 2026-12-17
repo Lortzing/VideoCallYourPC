@@ -1,0 +1,66 @@
+# 跨网连接第一版 · 仅直连
+
+2026-12-17 · 原生实验，和原来的浏览器版独立运行。取消媒体中继，不部署 TURN 或 WebSocket 图片转发服务。无法直接访问时结束呼叫。三端都不需要 WebView。
+
+## 如何试用
+
+1. Mac 打开 VideoCallYourPC.app，从「选择本机地址」中选择或手填这台 Mac 上已分配、手机可以访问的 IPv4 或 IPv6 地址，点击「创建一次性邀请」。仅在该地址的 TCP 18944 端口等待，最长两分钟。不接受通配地址，不修改路由或防火墙。
+2. 通过可信渠道把邀请发给自己的手机。邀请包含地址和一次性密钥，避免保存在聊天记录、云剪贴板或日志中。Mac 在有连接进入、取消或超时时清除本次复制且未被替换的剪贴板内容。首个连接消耗邀请，如验证失败需重新创建。
+3. iPhone 或 Android 打开 App，粘贴邀请并呼叫。两种手机也可以从照片导入 Mac 上的一次性二维码，识别后仍需点呼叫。邀请照片与复制文本具有相同权限，避免同步到云端，使用后删除。核对确实是自己的呼叫，关闭敏感窗口后，在 Mac 手动同意共享主屏幕。首次使用需通过系统录屏授权。如需重启请重建邀请。
+4. 手机看到主屏画面后，可在任一端挂断。手机转后台、Mac 锁屏或显示器休眠会中止共享。只看主屏，无声音、键鼠控制、持久配对或自动接听。
+
+### 适用网络
+
+- 同一局域网或已互通的私网可以用 Mac 的内网地址。跨网可尝试双方具备 IPv6、Mac 有可达的全局 IPv6 地址且网络允许入站的环境。公网 IPv4 也必须直接分配给 Mac 且可达。
+- 手机在蜂窝网、Mac 只有家庭路由器下的私网地址时，一般无法通过该地址直连。公司防火墙、运营商 NAT、客户端隔离都可能阻断。不要公开旧版管理端口或关闭防火墙。
+- 当前邀请手工传递寻址信息，无云端依赖。尚未实现自动打洞。下一步建议试验仅交换连接信息的信令服务和 STUN，在三端使用原生 WebRTC ICE 检测可达路径，仅允许 host、srflx、prflx 候选，拒绝 relay。限制性网络下直接报告失败。
+
+### 实现和验证边界
+
+本机执行 ./build-native.sh 可构建三端。Mac 产物采用本机临时签名，iPhone 产物未签名，Android 产物采用调试签名。
+
+Mac 与 iPhone 使用 SwiftUI 和 Network.framework，Android 使用 Java 和原生 Android View。TCP 流上按长度分帧，双向随机挑战、HKDF-SHA256 会话密钥、AES-256-GCM 认证加密，方向与顺序参与校验。邀请泄露会危及会话，当前协议没有前向保密，尚未通过生产安全审计。Mac 手动接听后使用 ScreenCaptureKit 采集，最长边 1280 像素，最多约 5 帧/秒，每帧上限 2 MiB，等待对端确认后再发送下一帧。
+
+- Apple 端用完整 Xcode 打开 VideoCallYourPC.xcodeproj。macOS 14+、iOS 17+。真机需配置签名团队。无签名编译命令如下。
+- Android 8+。安装 JDK、Android SDK platform 35 和 Build Tools 35.0.0，设置 ANDROID_HOME 后执行 android/build.sh，生成 .local/android/VideoCallYourPC.apk。本地调试签名仅供测试。
+- test/direct.sh 使用 Swift、JDK 和 Python 3，运行 IPv4、IPv6 回环测试，使用合成 JPEG，分别验证 Swift 客户端和桌面 JVM 上的 Android 通信类，检查像素、帧确认和断开。没有调用真实录屏。此测试不能证明实体设备播放或真实跨网可达。
+
+```sh
+for sdk in macosx iphoneos; do
+  xcodebuild -project VideoCallYourPC.xcodeproj -target VideoCallYourPC -sdk "$sdk" \
+    -configuration Release SYMROOT="$PWD/.local/apps" OBJROOT="$PWD/.local/obj" \
+    CODE_SIGNING_ALLOWED=NO build || exit 1
+done
+```
+
+## 下一轮实测
+
+两种手机分别测试同 Wi-Fi、蜂窝网到可达 IPv6、蜂窝网到不可达私网。记录每类总拨号、认证成功、接听、首帧显示、挂断清理次数。不可达场景单独验证超时退出且不向第三方传输媒体。撤销录屏、锁屏、手机切后台和旧邀请重放分别检查。不要记录地址、密钥或画面。
+
+以下是行业调研，表中各产品的转发功能不在本项目范围内。
+
+## 产品证据
+
+| 产品 | 官方公开的连接方式 | 对本项目的参考 |
+| --- | --- | --- |
+| [向日葵](https://service.oray.com/question/16055.html) | 尝试 P2P 穿透，失败时通过服务端转发 | 用户只点一次连接 |
+| [Chrome 远程桌面](https://support.google.com/chrome/a/answer/16364503?hl=en) | Google 服务先协商，ICE/WebRTC 支持直接、STUN 穿透、TURN 转发 | 信令和实时媒体分开 |
+| [RustDesk](https://rustdesk.com/docs/en/self-host/client-configuration/) | ID 服务负责寻址，[hbbr 中继](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/relay/)可按区域部署 | 单独统计查找设备和媒体建立的成功率 |
+| [TeamViewer](https://www.teamviewer.com/en/global/support/knowledge-base/teamviewer-remote/troubleshooting/ports-used-by-teamviewer/) | 终端主动向外建立连接，支持 P2P，通常无需开放入站端口 | 不把 Mac 控制台暴露在公网 |
+| [Tailscale](https://tailscale.com/docs/reference/connection-types) | 私网组网，可经 DERP 或同网节点中继，也能 UDP 直连 | 可借鉴先通再优化的策略，独立安装组网工具不符合需求 |
+
+各产品公开的机制不同。没有依据认为它们都用 WebRTC，也没有能直接套用到本项目的穿透成功率。
+
+### ICE 选中连接的验证边界
+
+每轮协商按设备分别记录 SDP 和后续增量交换的候选，按组件、协议、地址、端口和类型核对选中连接。普通本机地址和服务器反射地址必须在对应一侧的记录中。依据 [RFC 8445 第 7.2.5.3.1 节](https://www.rfc-editor.org/rfc/rfc8445.html#section-7.2.5.3.1)，连通性检查期间还可能发现新的对端反射地址（prflx），每侧首次发现的每个不同端点也计入 64 条上限。任何中继候选都会结束本轮。
+
+信令模拟器只报告候选类型是否允许。Android 试验要求先看到连接成功和新的选中对，再按需请求本地统计。报告须在两秒内返回，且仅有一个传输对象，实际选中对处于 succeeded 状态，两端候选类型、地址、传输协议和端口均与本轮匹配。断线时清除旧结果，断线期间的事件不能让重连直接通过。缺失或不匹配的统计不能证明当前路径可用。本试验要求连接成功后再次收到选中对事件，实际 SDK 若只在连接前发送该事件，仍需补做统计恢复。是否接听与是否采集媒体独立判断。
+
+### 可选 SDK 离线回归
+
+先用 `bash rtc/fetch.sh` 获取固定版本并校验。默认 App 不依赖下载目录。随后可用 `bash test/native-regression.sh --sdk` 运行原生回归、SDK 独立检查和默认构建。已有校验文件时可以完全离线运行。
+
+- `test/rtc-apple.sh` 按 XCFramework 清单选取 Apple 设备和桌面切片，分别检查桥接代码。在 Apple Silicon Mac 上链接测试程序，只创建配置、会话描述、候选等对象，不创建 PeerConnection。
+- `test/rtc-android.sh` 在 JVM 中调用真实 SDK 类及合成统计对象，使用 Android 工具链转换为 dex，不启动 JNI。
+- 两端实际发送、STUN 映射、NAT 打洞、DTLS 与数据通道传输仍需单独联调。任何离线回归均不能作为公网可达的证据。

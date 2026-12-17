@@ -16,3 +16,28 @@
 - 任务中心新建只允许 Skydive 原文提交。默认周期 period 从启用或上次提交起计算分钟，定时 timed 使用 Mac 本地日期和时间且只提交一次，高级 cron 由 vendor/croner.js 计算五段表达式。预览、创建和恢复共用 cron.js 的 taskPlan。过期的暂停定时任务不得直接恢复。名称选填。关闭调度或存在其他启用任务时仅允许暂停保存，不能静默启用或恢复。断线须提示无法保存。旧任务保留 once、interval 和 monitor 执行逻辑。本机提醒和 Git 摘要不传给 Skydive，缺少 limit 的旧 Skydive 任务沿用原回填逻辑。新 Skydive 任务必须确认并限制次数，实际执行前须显式启用文字调度。单次和周期原文提交，只有监测需要附加回填要求，核对任务、轮次和回填码。先持久化发送中状态，不重发结果未知的指令。禁止用全局按键或剪贴板替代目标控件。悬浮球无权启用调度或检查输入框。
 - task.applescript 的进程、窗口先显式取列表再核对唯一性。检查输入框只读，不提到前台。仅明确提交时激活已有 Skydive。每一遍核对 Launcher 中唯一的 Instructions 输入框，AXEnabled 缺失时检查 AXValue 是否可写。写入前检查空白，提交前复核进程、前台、焦点和原文。未找到发送按钮时才可由 SkydiveReturn.swift 复核后向已验证的 PID 定向发送一次回车。禁止全局按键、剪贴板和失败重发。错误仅传固定阶段和数字错误码，区分未提交、可能有草稿和点击后未知。禁止记录脚本原始报错或输入内容。只读检查通过不代表实际发送或执行成功。
 - 单次本机结果与终态一起写盘，失败时重试保存。悬浮球管道只发启动凭证和 unread/clear 标志。使用注入时钟、临时数据和模拟执行器，VC_TEST_PROMPTS=1 仅配合回环 VC_TEST=1 开启模拟调度。不用真实设备、外部通知或持续任务。改动后运行 node --test test/desk.js、node test/tools.js、node test/features.js，分别运行 swiftc -typecheck Floating.swift、swiftc -typecheck SkydiveReturn.swift 和 osacompile 只检查编译。区分界面提交、Skydive 执行和实际投递。
+
+- 原生直连实验见 CROSS_NETWORK.md、native/ 和 android/。仅允许设备直连，失败时明确结束，不经第三方转发媒体。保留原浏览器服务的私网和回环限制。运行 test/direct.sh 验证 Swift 与 JVM 在 IPv4/IPv6 回环的合成画面、认证和挂断。Android 构建使用 android/build.sh，Apple 构建见 CROSS_NETWORK.md。禁止默认测试真实录屏，区分 JVM 协议检查、真机播放和跨网可达。
+- [PROJECT_PLAN.md](PROJECT_PLAN.md) 第 12 节记录原生推进状态。更新需求编号与验证范围，区分临时二维码和持久配对。native/InvitationUI.swift 负责 Apple 侧地址筛选和二维码处理，测试限合成邀请，禁止输出邀请内容或截图。
+- 用户指定三端当前全部需求完成后统一交给用户做真机验收。主代理和所有 worker 开发期间只做构建、静态检查、自动化、模拟器或隔离回环验证，不分阶段真机测试、邀测或以真机结果作为推进前置条件。实际设备验证项目统一归入 PROJECT_PLAN.md 第 10 节。
+
+- 当前用户指定所有前端视觉和交互设计统一由 Orca 的 Grok 入口下 Gemini 模型负责。模型不可用时保留设计任务，未经用户同意不换模型。Claude worker 可并行开发独立小模块和测试，不能自行决定界面设计。
+
+- 仅直连协商回归运行 node --test test/ice-policy.js test/negotiation.js test/session.js test/signed-session.js。direct/negotiation.js 只做本地模拟，不能作为真实传输或设备授权证据。
+- Apple 身份测试使用 swiftc -parse-as-library native/DeviceKey.swift test/DeviceKeyCheck.swift -o .local/device-key-check 并运行 .local/device-key-check。替身仅在测试文件中，开发期不访问真实钥匙串。
+- Android 相册邀请回归用 android/test-qr.sh。test/direct.sh 通过匿名管道把 Apple 合成二维码传给 Android JVM 解码，禁止落盘或打印邀请。
+- 设备身份互通运行 test/key-interop.sh。保留 Android 测试替身 DeviceKeyCheck.InMemoryBackend，严禁记录密钥或使用真实设备存储。
+- native/SignalInput.swift 和 android/src/SignalInput.java 必须与 direct/signed-session.js 的签名字节契约一致。test/key-interop.sh 也检查 Node 端验签和拒绝篡改、重放。
+- test/trusted-peers.sh 用隔离临时目录验证 Apple 和 Android JVM 可信设备存储。撤销落盘失败时不能显示撤销完成，禁止用旧快照继续自动接听。
+- P04 字节契约参见 PAIRING.md。test/pairing-vectors.js 产生临时合成数据，仅允许管道送入测试进程，禁止将内容写入文件或输出到终端。
+- 执行 test/pairing-wire.sh 对同一批合成握手进行 Swift 与 JVM 互通检查。不要把单条消息验签通过当作完成设备配对。
+- test/auto-admission.sh 只使用合成密钥和临时目录。AutoAnswerGuard.isArmed 仅表示待机状态。实际来电必须验证签名后经 admit 核对当前可信记录、授权签发时的配对时间及系统权限，拒绝时禁止绕过。
+- test/live-pair.sh 联调原生握手及可信记录，使用隔离临时目录和内存密钥。VCP2 配对传输契约见 PAIRING.md，不可直接授予 VC1 媒体权限。
+- test/handshake.sh 汇总原生配对状态机和 test/live-pair.sh。宿主保存设备须通过 PairingRegistration 的登记接口消费本轮已确认握手，显式重配必须校验本端握手开始时间晚于撤销时间。
+- test/pair-session.sh 只在 IPv4/IPv6 回环随机端口联调 VCP2，使用临时软件密钥。保持核对码及其摘要在协议之外，禁止把测试中的模拟确认用于实际 App。
+- test/presence.sh 覆盖 N03 内存登记、挑战、双手机互斥、原生签名及管道验签。test/live-presence.js 由 test/live-pair.sh 驱动，不能直接把管道数据输出到终端。线上状态和协商名额不能作为接听或媒体授权。
+- test/pair-transport.sh 覆盖 Android 与 Apple 的 VCP2 传输、正式地址规则及 test/pair-session.sh。JVM 测试以 -Djdk.net.hosts.file=/dev/null 隔离系统解析器，Android 测试通道只连 127.0.0.1 或 ::1。变异测试也要保留此限制，不用真实域名作反例。
+- N04 的可选依赖用 rtc/fetch.sh 分平台下载。只允许使用 .local/rtc/150.7871.10 下通过哈希和归档检查的文件，上层目录是未校验的断点文件。默认构建不依赖它们。
+- test/ice-interop.sh 以同一批合成数据逐项对照 Node、Swift 与 Java，另查累计上限、断路与重选。test/rtc-android.sh 需要先运行 rtc/fetch.sh android，独立编译 SDK 适配试验，不运行 JNI 或真实网络，不改变默认 App 构建。
+- Node 的 pairTypesAllowed 只表示候选类型可接受。测试 ICE 状态时须覆盖断线回调、重新连接后的新选中对、两侧候选来源和 prflx 计数。宿主不能从远端消息推断本地选中对。
+- 用 test/native-regression.sh 汇总原生离线回归、回环传输和三端构建。加 --sdk 时需先独立取得并校验本地 SDK，回归脚本不自动联网。Apple 的统计回调必须在发起统计请求之前创建，旧请求不能覆盖重连后的状态。

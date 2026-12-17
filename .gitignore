@@ -11,3 +11,6 @@ VideoCallYourPC-*.zip
 *.log
 *.wav
 *.pkg
+
+xcuserdata/
+*.xcworkspace/
