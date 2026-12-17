@@ -23,6 +23,7 @@ done
 if [[ ${1:-} == --sdk ]]; then
   bash test/rtc-android.sh
   bash android/build.sh --rtc
+  python3 test/rtc-apk.py
   bash test/rtc-apple.sh
 fi
 bash build-native.sh

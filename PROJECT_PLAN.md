@@ -221,3 +221,4 @@ Mac 来电显示已验证设备名称、授权范围及共享对象，陌生邀�
 | 2026-12-17 | N03、N05 Android Java 签名与 Swift 联调 | test/native-regression.sh --sdk 通过 | Java 签名描述 242 项检查通过。Swift/Swift、Swift/JVM 两种信令均成功建立加密回环通道，双向各 16 KiB 内容一致。Java 在验签、签名后再查期限。WebRTC 引擎仍为 macOS 双实例，尚无 Android JNI 或跨网打洞证据。三端构建通过 |
 | 2026-12-17 | N03、N05 回环 HTTP 信令 | 本地 SDK 回归通过 | 已配对 Swift 与 JVM 通过本机 HTTP 完成签名登记、查询、拨号和下线。另用同一台 Mac 上的两个 SDK 端点经同一服务交换签名 offer 和 answer，信令进程退出后直连传输双向各 16 KiB。覆盖重放、忙线、租约过期、撤销、重配和中继拒绝。无公网部署、真实媒体及跨网验收 |
 | 2026-12-17 | N04 Android SDK 打包 | 实验包构建通过 | android/build.sh --rtc 打包 WebRTC Java 类和四个 ABI 的 JNI 库，v2、v3 签名与 zipalign 检查通过。默认 App 使用原有入口，未运行 Android JNI |
+| 2026-12-17 | N05 Android 手机协商 | JVM 116 项检查与 SDK 实验包通过 | DirectPeer 先验签再建连接，核对单条数据通道、DTLS 指纹、角色和候选。收发前重新取统计，关闭时异步释放，单条限制 256 KiB。整套 --sdk 通过后增加 11 项边界检查，复跑 Android SDK、D8、实验包、签名和包内容检查通过。未接入用户界面或启动 JNI |

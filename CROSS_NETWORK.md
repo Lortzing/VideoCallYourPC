@@ -81,3 +81,11 @@ done
 4. 双端交换数据前核对本地 ICE 和 DTLS 统计。若系统使用 ZeroTier、Tailscale 等虚拟网络，应用层的 host 候选无法证明底层隧道没有中继。底层路径需从组网工具查询，不能用虚拟 IP 可达推定。
 
 `bash android/build.sh --rtc` 生成独立的本地调试包 `.local/android/VideoCallYourPC-rtc.apk`，校验固定 Maven AAR，打入四个 ABI 的 JNI 库并检查 APK 签名和对齐。默认构建和现有 VC1 入口保持独立。SDK 二进制的第三方声明和许可清单须在分发前核对，仓库不发布调试包。
+
+### Android 数据通道协商
+
+`rtc/android/DirectPeer.java` 接受由宿主初始化的 PeerConnectionFactory、设备密钥和绑定本次呼叫的 SignedDescription。手机先验签 Mac 的 offer，再创建连接。等 ICE 收集完毕后，对完整 answer 签名。当前只接收一条远端数据通道，拒绝额外音视频轨道。主机端必须先完成授权，协商器本身不授予屏幕访问权。
+
+收发单条最多 256 KiB。收包先进入有界队列，最多 64 条且总计不超过 4 MiB。发送和交付前各自重新请求本地统计。回调内不能同步反调发送或等待释放，宿主应在独立线程处理耗时工作。关闭时拒绝新数据，排队释放 SDK 资源。当前逐包核验方式的吞吐量尚未实测。
+
+`bash test/rtc-android.sh` 使用模拟 PeerConnection 和内存密钥。打包后运行 `python3 test/rtc-apk.py` 检查实验 APK 中的类、四个 JNI 库和两个 64 位架构的 ELF 对齐。默认 App 未初始化这条连接链路。
