@@ -14,4 +14,7 @@ swiftc -parse-as-library native/{DirectICE,ICENegotiation}.swift test/ICENegotia
 "$out/state"
 swiftc -parse-as-library native/{DirectICE,ICENegotiation,DirectRTC}.swift test/DirectRTCCheck.swift -o "$out/rtc"
 "$out/rtc"
+swiftc -parse-as-library native/{DeviceKey,SignalInput,SignedDescription,DirectICE}.swift \
+ test/SignedDescriptionCheck.swift -o "$out/signed"
+"$out/signed"
 node test/ice-interop.js

@@ -1,11 +1,13 @@
 import Foundation
 import WebRTC
+import CryptoKit
 
 // Two SDK peers in a single sandboxed process. No media tracks, STUN or TURN.
 // All descriptions stay in memory. Only loopback addresses may be exchanged.
 private enum Failure: Error { case setup, timeout, description, address, data, stats }
 private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     let gate = DirectRTC()
+    let signaling: SignedDescription
     let gathered = DispatchSemaphore(value:0)
     let opened = DispatchSemaphore(value:0)
     let received = DispatchSemaphore(value:0)
@@ -16,7 +18,8 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
     var remoteCandidates = [String]()
     let constraints = RTCMediaConstraints(mandatoryConstraints:nil,optionalConstraints:nil)
 
-    init(_ factory: RTCPeerConnectionFactory) throws {
+    init(_ factory: RTCPeerConnectionFactory, signaling: SignedDescription) throws {
+        self.signaling = signaling
         super.init()
         let config = try DirectRTC.sdkConfiguration()
         config.tcpCandidatePolicy = .disabled
@@ -109,9 +112,13 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         guard count > 0 else { throw Failure.address }
         let filtered = RTCSessionDescription(type:local.type,sdp:allowed.joined(separator:"\r\n"))
         try gate.description(.local,sdk:filtered)
-        peer.remoteCandidates = localCandidates
-        try peer.gate.description(.remote,sdk:filtered)
-        peer.connection.setRemoteDescription(filtered) { error in success = error == nil; done.signal() }
+        let packet = try signaling.send(filtered.sdp)
+        let verified = try peer.signaling.receive(packet)
+        let incoming = RTCSessionDescription(type:offer ? .offer : .answer,sdp:verified)
+        try peer.gate.description(.remote,sdk:incoming)
+        peer.remoteCandidates = verified.components(separatedBy:"\r\n")
+            .filter { $0.hasPrefix("a=candidate:") }.map { String($0.dropFirst(2)) }
+        peer.connection.setRemoteDescription(incoming) { error in success = error == nil; done.signal() }
         try wait(done)
         guard success else { throw Failure.description }
     }
@@ -147,7 +154,20 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         options.disableNetworkMonitor = true
         options.disableEncryption = false
         factory.setOptions(options)
-        let a = try Peer(factory), b = try Peer(factory)
+        let mac = P256.Signing.PrivateKey(), phone = P256.Signing.PrivateKey()
+        let session = SymmetricKey(size:.bits256).withUnsafeBytes { bytes in
+            bytes.map { String(format:"%02x",$0) }.joined()
+        }
+        let deadline = UInt64(Date().timeIntervalSince1970 * 1000) + 30000
+        func endpoint(_ role: SignalInput.Role, _ key: P256.Signing.PrivateKey) throws -> Peer {
+            let signaling = try SignedDescription(role:role,
+                mac:DeviceKeyPublic(x963:mac.publicKey.x963Representation)!,
+                phone:DeviceKeyPublic(x963:phone.publicKey.x963Representation)!,
+                session:session,expiresAt:deadline,
+                signer:{ try key.signature(for:$0).derRepresentation })
+            return try Peer(factory,signaling:signaling)
+        }
+        let a = try endpoint(.mac,mac), b = try endpoint(.phone,phone)
         defer { a.close(); b.close() }
         guard let channel = a.connection.dataChannel(forLabel:"synthetic",configuration:RTCDataChannelConfiguration())
         else { throw Failure.setup }

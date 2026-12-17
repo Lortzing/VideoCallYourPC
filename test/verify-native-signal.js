@@ -17,4 +17,4 @@ for(const role of ['mac','phone']){
 }
 assert.equal(link.pairTypesAllowed,false)
 link.close()
-console.log('Swift and JVM signaling signatures accepted by Node, tampering and replay rejected')
+console.log('Native signaling signatures accepted by Node, tampering and replay rejected')

@@ -40,7 +40,7 @@ xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos14.0 \
 xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos14.0 \
   -F "$framework" -framework WebRTC -Xlinker -rpath -Xlinker "$PWD/$framework" \
   native/{DirectICE,ICENegotiation,DirectRTC}.swift rtc/apple/WebRTCBridge.swift \
-  test/RTCDataLoop.swift -o "$out/data-loop"
+  native/{DeviceKey,SignalInput,SignedDescription}.swift test/RTCDataLoop.swift -o "$out/data-loop"
 # Avoid writing any SDK network diagnostics to test logs.
 python3 - "$out/data-loop" <<'PY'
 import subprocess,sys
