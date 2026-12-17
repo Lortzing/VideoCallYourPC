@@ -37,7 +37,8 @@ public class MainActivity extends Activity {
         panel.setBackgroundColor(Color.rgb(14,30,39));
         panel.setPadding(36,64,36,64);
         panel.setOnApplyWindowInsetsListener((v,i) -> {
-            v.setPadding(36,64+i.getSystemWindowInsetTop(),36,64+i.getSystemWindowInsetBottom());
+            v.setPadding(36+i.getSystemWindowInsetLeft(),64+i.getSystemWindowInsetTop(),
+                36+i.getSystemWindowInsetRight(),64+i.getSystemWindowInsetBottom());
             return i;
         });
         status = new TextView(this);
@@ -224,6 +225,14 @@ public class MainActivity extends Activity {
         invite.setVisibility(View.VISIBLE);
         importQr.setVisibility(View.VISIBLE);
         action.setText("呼叫我的 Mac");
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        // Retain this activity and session during rotation. The existing
+        // weighted image view will fit the new available area.
+        image.requestLayout();
+        getWindow().getDecorView().requestApplyInsets();
     }
 
     @Override protected void onStop() {

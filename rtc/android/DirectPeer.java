@@ -146,7 +146,8 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     /** 单条收包上限。 */
     static final int MAX_RECEIVE_BYTES = 262_144;
     /** 排队等待核验的收包条数上限。 */
-    static final int MAX_RECEIVE_QUEUE = 64;
+    static final int MAX_RECEIVE_QUEUE =
+        (ScreenReceiver.MAX_FRAME_BYTES + ScreenReceiver.CHUNK_BYTES - 1) / ScreenReceiver.CHUNK_BYTES;
     /** 排队等待核验的收包总字节上限。 */
     static final long MAX_RECEIVE_QUEUE_BYTES = 4L * 1024 * 1024;
 

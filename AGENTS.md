@@ -51,3 +51,4 @@
 - dial 的截止时间取 30 秒上限与本次 Mac 在线租约的较早值。续租不能改写已签名的截止时间。用 test/presence.js 和 test/rendezvous.js 同时核验。
 - 画面传输见 native/ScreenStream.swift、native/RTC/ScreenChannel.swift、android/src/ScreenReceiver.java 和 rtc/android/ScreenChannel.java。Swift 与 Java 必须一致拒绝跳号、重放、错位和越界。test/screen-stream.sh 的 Mac 来电测试不可调用 accept 或真实录屏。只准向 test/SDPPartner.swift 管道发送合成图像。
 - build-native.sh --rtc 和 test/rtc-apple.sh 共用 rtc/apple/extract.sh。Apple WebRTC 桥接位于 native/RTC，由编译器按 SDK 是否存在选择。保留默认 VC1 无 SDK 构建。勿将调试包或 SDK 提交到 Git。
+- Android 转屏由 MainActivity 处理，实际进入后台仍在 onStop 释放连接。android/build.sh 核验打包后的 configChanges。DirectPeer 收包队列按最大画面的分片数计算，保留独立字节上限。test/rtc-android.sh 覆盖暂停消费时整帧突发与超限关闭。

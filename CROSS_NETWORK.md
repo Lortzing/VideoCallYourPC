@@ -86,7 +86,7 @@ done
 
 `rtc/android/DirectPeer.java` 接受由宿主初始化的 PeerConnectionFactory、设备密钥和绑定本次呼叫的 SignedDescription。手机先验签 Mac 的 offer，再创建连接。等 ICE 收集完毕后，对完整 answer 签名。当前只接收一条远端数据通道，拒绝额外音视频轨道。主机端必须先完成授权，协商器本身不授予屏幕访问权。
 
-收发单条最多 256 KiB。收包先进入有界队列，最多 64 条且总计不超过 4 MiB。发送和交付前各自重新请求本地统计。回调内不能同步反调发送或等待释放，宿主应在独立线程处理耗时工作。关闭时拒绝新数据，排队释放 SDK 资源。当前逐包核验方式的吞吐量尚未实测。
+收发单条最多 256 KiB。收包先进入有界队列，最多容纳一个最大帧所需的 128 片，排队总字节数仍不超过 4 MiB。发送和交付前各自重新请求本地统计。回调内不能同步反调发送或等待释放，宿主应在独立线程处理耗时工作。关闭时拒绝新数据，排队释放 SDK 资源。当前逐包核验方式的吞吐量尚未实测。
 
 `bash test/rtc-android.sh` 使用模拟 PeerConnection 和内存密钥。打包后运行 `python3 test/rtc-apk.py` 检查实验 APK 中的类、四个 JNI 库和两个 64 位架构的 ELF 对齐。默认 App 未初始化这条连接链路。
 
@@ -106,3 +106,5 @@ done
 - `bash test/screen-stream.sh` 检查 Swift 和 Java 的报文边界及 Mac 接听前的占用、挂断和异常确认。测试不会触发屏幕捕获。
 - `bash test/rtc-apple.sh` 在出站受限的同机 SDK 回环中传输多帧合成 JPEG，检查原始内容、解码、确认及中途撤权。Swift/JVM 路径另将接收端实际收到的分片经内存管道交给 Android 重组代码，使用 JVM ImageIO 解码并核对摘要。两端传输引擎仍运行在 Mac。
 - `bash test/rtc-android.sh` 在 JVM 替身中检查分片和确认都经过新统计。真实 Android Bitmap 解码、iOS 显示、跨网可达与真实屏幕统一留给项目最终验收。
+
+Android 的 MainActivity 自行处理横竖屏与窗口尺寸变化，复用原有画面和连接，按新窗口重新计算边距。真正进入后台时仍由 onStop 关闭连接。构建检查两种 APK 的配置声明，旋转时的实际显示和生命周期仍需统一真机验收。

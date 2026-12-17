@@ -673,6 +673,39 @@ public final class DirectPeerCheck {
     }
 
     private static void screen() {
+        test("maximum frame while statistics are delayed", () -> {
+            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer)) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                rig.select();
+                byte[] frame = new byte[ScreenReceiver.MAX_FRAME_BYTES];
+                for (int i = 0; i < frame.length; i++) frame[i] = (byte)(i / ScreenReceiver.CHUNK_BYTES);
+                CountDownLatch gate = new CountDownLatch(1);
+                rig.connection().statsGate = gate;
+                java.util.concurrent.FutureTask<Void> held =
+                    new java.util.concurrent.FutureTask<>(rig.peer::verifyDirect, null);
+                new Thread(held).start();
+                try {
+                    awaitCall(rig.connection(), "getStats");
+                    for (int offset = 0; offset < frame.length; offset += ScreenReceiver.CHUNK_BYTES) {
+                        int size = Math.min(ScreenReceiver.CHUNK_BYTES, frame.length - offset);
+                        ByteBuffer packet = ByteBuffer.allocate(ScreenReceiver.HEADER_BYTES + size);
+                        packet.put((byte)0x11).putInt(1).putInt(frame.length).putInt(offset);
+                        packet.put(frame, offset, size).flip();
+                        channel.observer.onMessage(new DataChannel.Buffer(packet, true));
+                    }
+                    check(screen.isOpen() && channel.sent.isEmpty(), "whole frame fits while receiver is blocked");
+                } finally {
+                    gate.countDown();
+                }
+                held.get(3, java.util.concurrent.TimeUnit.SECONDS);
+                check(Arrays.equals(frame, screen.frame()), "maximum frame survives burst");
+                check(channel.sent.isEmpty(), "no early acknowledgement during burst");
+                screen.ack();
+                check(channel.sent.size() == 1 && rig.connection().stats == 130,
+                    "128 verified chunks plus initial check and verified acknowledgement");
+            }
+        });
         test("screen assembly and acknowledgement", () -> {
             try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer)) {
                 rig.answer();

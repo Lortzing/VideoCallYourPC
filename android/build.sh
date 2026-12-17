@@ -49,4 +49,8 @@ fi
 "$tools/apksigner" sign --ks "$out/debug.jks" --ks-pass pass:android --out "$tmp/signed.apk" "$tmp/aligned.apk"
 "$tools/apksigner" verify --verbose "$tmp/signed.apk"
 "$tools/zipalign" -c -P 16 4 "$tmp/signed.apk"
+# Rotation must preserve the current Activity. Check the compiled manifest
+# in both variants: orientation, screenLayout, screenSize, smallestScreenSize.
+"$tools/aapt2" dump xmltree --file AndroidManifest.xml "$tmp/signed.apk" > "$tmp/manifest.txt"
+grep -Eq 'android:configChanges[^=]*=0x0*[dD]80$' "$tmp/manifest.txt"
 mv "$tmp/signed.apk" "$apk"
