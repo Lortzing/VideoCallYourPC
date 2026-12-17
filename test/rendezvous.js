@@ -99,6 +99,7 @@ test('renewing an expired Mac lease cannot resurrect a younger offer',async t=>{
  await p.poll('register')
  advance(80000)
  const call=await p.poll('dial')
+ assert.equal(call.expiresAt,91000)
  await p.signal(call,'mac',offer)
  advance(10000)
  assert.ok(!(await p.poll('register')).call)

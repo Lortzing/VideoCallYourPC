@@ -75,7 +75,7 @@ done
 
 所有操作使用 POST /v1 和 application/json。请求含 id、action，challenge 另带 operation，presence 与 signal 另带 packet。packet 中签名与原始消息用标准 Base64，其余字段见 direct/signed-session.js。仅在内存中保留当前一次协商。
 
-1. Mac 签名 register 保持 90 秒在线。手机签名 lookup 查在线状态，dial 发起 30 秒协商。每次轮询重新申请一次性 15 秒挑战。
+1. Mac 签名 register 保持 90 秒在线。手机签名 lookup 查在线状态，dial 发起最长 30 秒的协商，截止时间不超过拨号时的 Mac 在线租约，后续续租不延长已签名的期限。每次轮询重新申请一次性 15 秒挑战。
 2. Mac 再次 register 取得待接来电。Mac 发送签名 offer，手机用 lookup 取回。手机发送签名 answer，Mac 用 register 取回。两端必须自行验签，授权仍由 Mac 决定。
 3. 服务只收单个数据通道的完整描述和签名挂断。HTTP 回环用例在传输前停止信令进程，随后再次核验直连和收发结果。协商期结束、下线、撤销或重配后不再提供旧描述。在线登记和协商不承载屏幕与音频，也不代表来电已经接听。
 4. 双端交换数据前核对本地 ICE 和 DTLS 统计。若系统使用 ZeroTier、Tailscale 等虚拟网络，应用层的 host 候选无法证明底层隧道没有中继。底层路径需从组网工具查询，不能用虚拟 IP 可达推定。

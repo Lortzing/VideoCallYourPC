@@ -74,7 +74,7 @@ function createPresence({macKey,phoneKey,now=Date.now}={},busy){
    case 'dial': {
     if(!until)fail('offline')
     if(call||busy())fail('busy')
-    const sessionId=token(),deadline=time+30000
+    const sessionId=token(),deadline=Math.min(until,time+30000)
     call=signedSession({...keys,sessionId,expiresAt:deadline,now:()=>last})
     return {session:sessionId,expiresAt:deadline}
    }

@@ -48,3 +48,4 @@
 - direct/rendezvous.js 仅供回环联调。test/presence.sh 覆盖 HTTP 认证与过期，test/rtc-apple.sh 通过 test/RTCService.swift 和 test/rtc-service.js 验证签名描述交换。不得把测试公钥管道或明文 HTTP 用于公网。只允许固定阶段输出，禁止记录路由标识、请求体和响应体。
 - android/build.sh --rtc 仅构建本地实验 APK，不能包含测试伙伴。检查四个 ABI、zipalign 及签名。不得从 ICE host 推断用户自行安装的组网工具底层路径。
 - rtc/android/DirectPeer.java 仅用于 --rtc。每次发送和接收都要核对当前一轮统计。SDK 回调不得同步释放连接。test/rtc-android.sh 使用 JVM 替身，test/rtc-apk.py 校验实验包的 DEX 类、JNI 与 ELF 对齐，两者均不运行真实 JNI。
+- dial 的截止时间取 30 秒上限与本次 Mac 在线租约的较早值。续租不能改写已签名的截止时间。用 test/presence.js 和 test/rendezvous.js 同时核验。
