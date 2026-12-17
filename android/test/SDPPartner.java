@@ -43,5 +43,16 @@ public final class SDPPartner {
         send(answer.message());
         send(answer.signature());
         state.close();
+        javax.imageio.ImageIO.setUseCache(false);
+        ScreenReceiver receiver = new ScreenReceiver();
+        for (int i = 0; i < 3; ++i) {
+            byte[] frame;
+            do { frame = receiver.receive(read()); } while (frame == null);
+            java.awt.image.BufferedImage decoded = javax.imageio.ImageIO.read(new ByteArrayInputStream(frame));
+            if (decoded == null || decoded.getWidth() != 640 || decoded.getHeight() != 360) throw new IOException();
+            send(java.security.MessageDigest.getInstance("SHA-256").digest(frame));
+            send(receiver.displayed());
+        }
+        receiver.close();
     }
 }

@@ -15,7 +15,7 @@ final class SDPPartner: DescriptionEndpoint {
 
     func start(mac:DeviceKeyPublic, session:String, deadline:UInt64) throws -> DeviceKeyPublic {
         java.executableURL = URL(fileURLWithPath:"/usr/bin/java")
-        java.arguments = ["-Djdk.net.hosts.file=/dev/null","-cp",classes,"com.lortzing.videocall.SDPPartner"]
+        java.arguments = ["-Djava.awt.headless=true","-Djdk.net.hosts.file=/dev/null","-cp",classes,"com.lortzing.videocall.SDPPartner"]
         java.standardInput = input
         java.standardOutput = output
         try java.run()
@@ -50,9 +50,13 @@ final class SDPPartner: DescriptionEndpoint {
     func send(_ sdp:String) throws -> SignedDescription.Packet {
         try write(Data(sdp.utf8))
         let packet = try SignedDescription.Packet(message:read(),signature:read())
+        return packet
+    }
+    func fragment(_ data:Data) throws { try write(data) }
+    func decoded() throws -> (Data,Data) { (try read(),try read()) }
+    func finish() throws {
         input.fileHandleForWriting.closeFile()
         java.waitUntilExit()
         guard java.terminationStatus == 0 else { throw Failure.invalid }
-        return packet
     }
 }

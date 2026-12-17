@@ -19,7 +19,7 @@ import java.util.concurrent.*;
 
 public class MainActivity extends Activity {
     private static final int REQUEST_IMAGE = 2;
-    private Direct active;
+    private ScreenSession active;
     private TextView status;
     private EditText invite;
     private ImageView image;
@@ -149,38 +149,64 @@ public class MainActivity extends Activity {
         if (active != null) { stop("已挂断"); return; }
         String text = invite.getText().toString();
         if (text.trim().isEmpty()) return;
+        final Direct direct = new Direct();
+        beginSession(new ScreenSession() {
+            private volatile boolean closed;
+            public boolean isOpen() { return !closed; }
+            public byte[] frame() throws Exception { return direct.frame(); }
+            public void ack() throws Exception { direct.ack(); }
+            public void close() { closed = true; direct.close(); }
+        }, () -> direct.connect(text,18944));
+    }
+
+    // Called on the activity thread after the paired connection is verified.
+    void startAuthenticated(ScreenSession session) {
+        if (active != null || decoding || isFinishing() || isDestroyed() || !session.isOpen()) { session.close(); return; }
+        beginSession(session, () -> {});
+    }
+
+    private interface Connect { void run() throws Exception; }
+
+    private void beginSession(ScreenSession session, Connect connect) {
         decodeGeneration++;
         invite.setText("");
         invite.setVisibility(View.GONE);
         importQr.setVisibility(View.GONE);
         action.setText("挂断");
         status.setText("正在建立加密直连…");
-        Direct session = new Direct();
         active = session;
-        new Thread(() -> receive(session, text)).start();
+        new Thread(() -> receive(session, connect)).start();
     }
 
-    private void receive(Direct session, String text) {
-        try (Direct link = session) {
-            link.connect(text,18944);
+    private void receive(ScreenSession session, Connect connect) {
+        try (ScreenSession link = session) {
+            connect.run();
             runOnUiThread(() -> { if (active == link) status.setText("等待 Mac 接听…"); });
             while (true) {
                 byte[] bytes = link.frame();
+                if (bytes.length < 4 || bytes.length > ScreenReceiver.MAX_FRAME_BYTES ||
+                    bytes[0] != (byte)0xff || bytes[1] != (byte)0xd8 ||
+                    bytes[bytes.length - 2] != (byte)0xff || bytes[bytes.length - 1] != (byte)0xd9)
+                    throw new IOException();
                 BitmapFactory.Options opt = new BitmapFactory.Options();
                 opt.inJustDecodeBounds = true;
                 BitmapFactory.decodeByteArray(bytes,0,bytes.length,opt);
-                if (opt.outWidth < 1 || opt.outHeight < 1 || opt.outWidth > 1280 || opt.outHeight > 1280)
+                if (!"image/jpeg".equals(opt.outMimeType) || opt.outWidth < 1 || opt.outHeight < 1 || opt.outWidth > 1280 || opt.outHeight > 1280)
                     throw new IOException();
                 Bitmap frame = BitmapFactory.decodeByteArray(bytes,0,bytes.length);
-                if (frame == null) throw new IOException();
+                if (frame == null || frame.getWidth() != opt.outWidth || frame.getHeight() != opt.outHeight) throw new IOException();
                 CountDownLatch applied = new CountDownLatch(1);
                 runOnUiThread(() -> {
-                    if (active != link) return;
+                    if (active != link || !link.isOpen()) {
+                        frame.recycle();
+                        applied.countDown();
+                        return;
+                    }
                     status.setText("加密直连 · Mac 主屏幕");
                     image.setImageBitmap(frame);
                     applied.countDown();
                 });
-                if (!applied.await(3,TimeUnit.SECONDS)) return;
+                if (!applied.await(3,TimeUnit.SECONDS) || !link.isOpen()) return;
                 link.ack();
             }
         } catch (Exception ignored) {

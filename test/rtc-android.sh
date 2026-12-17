@@ -12,7 +12,7 @@ mkdir -p "$out/classes" "$out/dex"
 echo "a7fce0bd117e52e7dcf5f89a8a706ff4b7c03fb54f496fb404a03f87b215e343  $aar" | shasum -a 256 -c -
 unzip -p "$aar" classes.jar > "$out/rtc.jar"
 javac --release 8 -Xlint:-options -cp "$out/rtc.jar:$platform" -d "$out/classes" \
- android/src/{DeviceKey,Direct,DirectICE,ICENegotiation,SignalInput,SignedDescription}.java rtc/android/{DirectRTC,DirectPeer}.java
+ android/src/{DeviceKey,Direct,DirectICE,ICENegotiation,SignalInput,SignedDescription,ScreenSession,ScreenReceiver}.java rtc/android/{DirectRTC,DirectPeer,ScreenChannel}.java
 javac --release 8 -Xlint:-options -cp "$out/classes:$out/rtc.jar:$platform" -d "$out/tests" rtc/android/{DirectRTCCheck,DirectPeerCheck}.java
 java -Djdk.net.hosts.file=/dev/null -cp "$out/tests:$out/classes:$out/rtc.jar" com.lortzing.videocall.DirectRTCCheck
 java -Djdk.net.hosts.file=/dev/null -cp "$out/tests:$out/classes:$out/rtc.jar" com.lortzing.videocall.DirectPeerCheck

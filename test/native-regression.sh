@@ -15,14 +15,14 @@ for unit in AccessPolicy DeviceKey; do
   "$out/$unit"
 done
 for script in android/test-device-key android/test-qr test/key-interop test/trusted-peers \
-              test/auto-admission test/direct test/pairing-wire test/handshake \
+              test/auto-admission test/screen-stream test/direct test/pairing-wire test/handshake \
               test/pair-transport test/presence test/ice-interop; do
   echo "Running $script"
   bash "$script.sh"
 done
 if [[ ${1:-} == --sdk ]]; then
   bash test/rtc-android.sh
-  bash android/build.sh --rtc
+  bash build-native.sh --rtc
   python3 test/rtc-apk.py
   bash test/rtc-apple.sh
 fi

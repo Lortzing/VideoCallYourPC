@@ -1,6 +1,7 @@
 import Foundation
 import WebRTC
 import CryptoKit
+import AppKit
 
 // Two SDK peers in a single sandboxed process. No media tracks, STUN or TURN.
 // All descriptions stay in memory. Only loopback addresses may be exchanged.
@@ -135,14 +136,14 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
 }
 
 @main struct RTCDataLoop {
-    static func main() {
-        do { try run() }
+    @MainActor static func main() async {
+        do { try await run() }
         catch {
             print("RTC loop failed: \(error as? Failure ?? .setup)")
             exit(1)
         }
     }
-    static func run() throws {
+    @MainActor static func run() async throws {
         RTCSetMinDebugLogLevel(.none)
         RTCInitializeSSL()
         defer { RTCCleanupSSL() }
@@ -196,5 +197,69 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         try a.verify(); try b.verify()
         print(service != nil ? "Swift/HTTP signing" : java == nil ? "Swift signaling" : "Swift/JVM signaling")
         print("Two-way WebRTC loopback: 16 KiB each direction passed")
+        if let java {
+            var frames = ScreenStream()
+            for i in 1...3 {
+                let jpeg = try syntheticJPEG(seed:i)
+                try frames.begin(jpeg)
+                while frames.hasNext {
+                    try a.verify()
+                    try a.send(frames.next(),to:b)
+                    try b.verify()
+                    guard let payload = b.payload else { throw Failure.data }
+                    try java.fragment(payload)
+                }
+                let (digest,ack) = try java.decoded()
+                guard digest == Data(SHA256.hash(data:jpeg)) else { throw Failure.data }
+                try b.verify()
+                try b.send(ack,to:a)
+                try a.verify()
+                guard let received = a.payload else { throw Failure.data }
+                try frames.acknowledge(received)
+            }
+            try java.finish()
+            print("JVM reassembled and decoded three WebRTC JPEG frames")
+        }
+        func screen(_ peer:Peer, mac:Bool) throws -> ScreenChannel {
+            guard let channel = peer.channel else { throw Failure.setup }
+            return try ScreenChannel(mac:mac, channel:channel, connection:peer.connection, gate:peer.gate,
+                 local:peer.localCandidates, remote:peer.remoteCandidates, valid:{ true })
+        }
+        let sender = try screen(a,mac:true), receiver = try screen(b,mac:false)
+        defer { sender.close(); receiver.close() }
+        for i in 1...3 {
+            let jpeg = try syntheticJPEG(seed:i)
+            guard jpeg.count > ScreenStream.chunk else { throw Failure.data }
+            try await sender.sendScreen(jpeg,allowed:{true})
+            let bytes = try await receiver.receive()
+            guard jpeg == bytes else { throw Failure.data }
+            let decoded = try ScreenJPEG.decode(bytes)
+            guard decoded.width == 640, decoded.height == 360 else { throw Failure.data }
+            try await receiver.send(Data([2]))
+            guard try await sender.receive() == Data([2]) else { throw Failure.data }
+        }
+        print("Three fragmented WebRTC JPEG frames decoded and acknowledged")
+        var checks = 0
+        do {
+            try await sender.sendScreen(Data(count:ScreenStream.chunk + 1)) {
+                checks += 1
+                return checks == 1
+            }
+            throw Failure.data
+        } catch ScreenStreamError.closed { guard checks == 2 else { throw Failure.data } }
+        print("Revoked screen access stopped the second fragment")
+    }
+
+    static func syntheticJPEG(seed:Int) throws -> Data {
+        let pixels = Data((0..<(640*360*4)).map { i in
+            i % 4 == 3 ? UInt8(255) : UInt8(truncatingIfNeeded:(i &* 73) ^ (i >> 7) ^ seed)
+        })
+        guard let provider = CGDataProvider(data:pixels as CFData),
+              let image = CGImage(width:640,height:360,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:640*4,
+                    space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.noneSkipLast.rawValue),
+                    provider:provider,decode:nil,shouldInterpolate:false,intent:.defaultIntent),
+              let bytes = NSBitmapImageRep(cgImage:image).representation(using:.jpeg,properties:[.compressionFactor:0.65])
+        else { throw Failure.data }
+        return bytes
     }
 }

@@ -79,6 +79,7 @@ public final class DirectPeerCheck {
         mac = macKey.create();
         phone = phoneKey.create();
         happyPath();
+        screen();
         verifiesFirst();
         media();
         nonTrickle();
@@ -667,6 +668,32 @@ public final class DirectPeerCheck {
                 check(rig.peer.state() == DirectPeer.State.ANSWERED, "a valid offer still succeeds afterwards");
             } finally {
                 rig.close();
+            }
+        });
+    }
+
+    private static void screen() {
+        test("screen assembly and acknowledgement", () -> {
+            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer)) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                rig.select();
+                byte[] frame = new byte[16385];
+                Arrays.fill(frame, (byte) 42);
+                for (int offset : new int[] {0, 16384}) {
+                    int size = Math.min(16384, frame.length - offset);
+                    ByteBuffer packet = ByteBuffer.allocate(13 + size);
+                    packet.put((byte)0x11).putInt(1).putInt(frame.length).putInt(offset);
+                    packet.put(frame, offset, size).flip();
+                    channel.observer.onMessage(new DataChannel.Buffer(packet, true));
+                }
+                check(Arrays.equals(frame, screen.frame()), "full frame delivered");
+                check(channel.sent.isEmpty() && rig.connection().stats == 2, "no ack before display");
+                screen.ack();
+                check(Arrays.equals(channel.sent.get(0), new byte[]{0x12,0,0,0,1})
+                    && rig.connection().stats == 3, "verified binary acknowledgement");
+                channel.observer.onMessage(new DataChannel.Buffer(ByteBuffer.wrap(frame), false));
+                check(rig.peer.awaitClosed(3000) && !screen.isOpen(), "text frame closes the screen");
             }
         });
     }

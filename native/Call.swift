@@ -6,12 +6,14 @@ import CoreImage
 import UIKit
 #endif
 
+extension Link: ScreenConnection {}
+
 @MainActor final class Call: ObservableObject {
     enum Phase { case idle, connecting, waiting, ringing, sharing }
     @Published var phase = Phase.idle
     @Published var message = "尚未连接"
     @Published var invitation = ""
-    private var current: Link?
+    private var current: ScreenConnection?
     private var deadline: Task<Void,Never>?
     #if os(iOS)
     @Published var image: UIImage?
@@ -73,36 +75,56 @@ import UIKit
                 timeout(10)
                 try await link.authenticate()
                 guard current === link else { return }
-                phase = .ringing
-                message = "手机请求查看整个主屏幕"
-                timeout(60)
-                while current === link {
-                    let reply = try await link.receive()
-                    guard current === link, phase == .sharing, awaitingAck, reply == Data([2]) else { throw LinkError.invalid }
-                    awaitingAck = false
-                    timeout(15)
-                }
                 #else
                 link.connect()
                 try await link.authenticate()
                 guard current === link else { return }
-                phase = .waiting
-                message = "等待 Mac 接听…"
-                timeout(75)
-                while current === link {
-                    let data = try await link.receive()
-                    guard current === link, let frame = UIImage(data:data)?.preparingForDisplay() else { throw LinkError.invalid }
-                    image = frame
-                    phase = .sharing
-                    message = "正在查看 Mac 主屏幕"
-                    timeout(15)
-                    try await link.send(Data([2]))
-                }
                 #endif
+                try await established(link)
             } catch {
                 if current === link { stop("直连已关闭或不可达，请检查网络和邀请有效期") }
             }
         }
+    }
+
+    // Only call after authenticating the paired peer and opening a direct channel.
+    // A new Mac call still requires local acceptance before capture starts.
+    func startAuthenticated(_ link: ScreenConnection) {
+        guard phase == .idle else { link.close(); return }
+        current = link
+        phase = .connecting
+        Task {
+            do { try await established(link) }
+            catch { if current === link { stop("直连已关闭或不可达，请检查网络和邀请有效期") } }
+        }
+    }
+
+    private func established(_ link: ScreenConnection) async throws {
+        guard current === link else { return }
+        #if os(macOS)
+        phase = .ringing
+        message = "手机请求查看整个主屏幕"
+        timeout(60)
+        while current === link {
+            let reply = try await link.receive()
+            guard current === link, phase == .sharing, awaitingAck, reply == Data([2]) else { throw LinkError.invalid }
+            awaitingAck = false
+            timeout(15)
+        }
+        #else
+        phase = .waiting
+        message = "等待 Mac 接听…"
+        timeout(75)
+        while current === link {
+            let data = try await link.receive()
+            guard current === link, let frame = try? ScreenJPEG.decode(data) else { throw LinkError.invalid }
+            image = UIImage(cgImage:frame)
+            phase = .sharing
+            message = "正在查看 Mac 主屏幕"
+            timeout(15)
+            try await link.send(Data([2]))
+        }
+        #endif
     }
 
     #if os(macOS)
@@ -141,9 +163,12 @@ import UIKit
                         guard current === link, unlocked(), CGPreflightScreenCaptureAccess(),
                               screen.displayID == CGMainDisplayID(),
                               let data = NSBitmapImageRep(cgImage:frame).representation(using:.jpeg,properties:[.compressionFactor:0.65]),
-                              data.count <= 2097152 else { throw LinkError.invalid }
+                              data.count <= ScreenJPEG.limit else { throw LinkError.invalid }
                         awaitingAck = true
-                        try await link.send(data)
+                        try await link.sendScreen(data) {
+                            current === link && phase == .sharing && unlocked() &&
+                            CGPreflightScreenCaptureAccess() && screen.displayID == CGMainDisplayID()
+                        }
                     }
                     try await Task.sleep(nanoseconds:200_000_000)
                 }

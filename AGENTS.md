@@ -49,3 +49,5 @@
 - android/build.sh --rtc 仅构建本地实验 APK，不能包含测试伙伴。检查四个 ABI、zipalign 及签名。不得从 ICE host 推断用户自行安装的组网工具底层路径。
 - rtc/android/DirectPeer.java 仅用于 --rtc。每次发送和接收都要核对当前一轮统计。SDK 回调不得同步释放连接。test/rtc-android.sh 使用 JVM 替身，test/rtc-apk.py 校验实验包的 DEX 类、JNI 与 ELF 对齐，两者均不运行真实 JNI。
 - dial 的截止时间取 30 秒上限与本次 Mac 在线租约的较早值。续租不能改写已签名的截止时间。用 test/presence.js 和 test/rendezvous.js 同时核验。
+- 画面传输见 native/ScreenStream.swift、native/RTC/ScreenChannel.swift、android/src/ScreenReceiver.java 和 rtc/android/ScreenChannel.java。Swift 与 Java 必须一致拒绝跳号、重放、错位和越界。test/screen-stream.sh 的 Mac 来电测试不可调用 accept 或真实录屏。只准向 test/SDPPartner.swift 管道发送合成图像。
+- build-native.sh --rtc 和 test/rtc-apple.sh 共用 rtc/apple/extract.sh。Apple WebRTC 桥接位于 native/RTC，由编译器按 SDK 是否存在选择。保留默认 VC1 无 SDK 构建。勿将调试包或 SDK 提交到 Git。

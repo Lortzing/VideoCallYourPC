@@ -1,3 +1,4 @@
+#if canImport(WebRTC)
 import Foundation
 import WebRTC
 
@@ -59,3 +60,4 @@ extension DirectRTC {
         }
     }
 }
+#endif
