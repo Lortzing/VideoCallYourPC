@@ -1,8 +1,11 @@
 package com.lortzing.videocall;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import org.webrtc.RTCStats;
 import org.webrtc.RTCStatsCollectorCallback;
 import org.webrtc.RTCStatsReport;
@@ -17,6 +20,13 @@ final class DirectRTC {
     private final ICENegotiation gate = new ICENegotiation();
 
     private boolean connected;
+    private final LongSupplier monotonicNanos;
+
+    DirectRTC() { this(System::nanoTime); }
+
+    DirectRTC(LongSupplier monotonicNanos) {
+        this.monotonicNanos = java.util.Objects.requireNonNull(monotonicNanos);
+    }
 
     // Local configuration only. Accept a DNS name, never a URL or credentials.
     static PeerConnection.RTCConfiguration configuration(String stunHost, int port) {
@@ -101,20 +111,65 @@ final class DirectRTC {
     // Never expose a cached "direct" flag. Validate a fresh local stats report
     // on demand, even if a pair-change notification was missed.
     void checkCurrent(PeerConnection connection, Consumer<Boolean> result) {
-        connection.getStats(statsCheck(result));
+        checkCurrent(connection, Collections.<String>emptyList(), Collections.<String>emptyList(), result);
+    }
+
+    // localCandidates and remoteCandidates are the candidate texts this
+    // generation already verified. They only allow recovery from the report
+    // itself; the gate still decides whether each one was announced.
+    void checkCurrent(PeerConnection connection, List<String> localCandidates, List<String> remoteCandidates,
+                      Consumer<Boolean> result) {
+        connection.getStats(statsCheck(localCandidates, remoteCandidates, result));
     }
 
     synchronized RTCStatsCollectorCallback statsCheck(Consumer<Boolean> result) {
+        return statsCheck(Collections.<String>emptyList(), Collections.<String>emptyList(), result);
+    }
+
+    // Create the callback before requesting statistics. Deliver the report to
+    // that callback so intervening path changes invalidate outstanding work.
+    synchronized RTCStatsCollectorCallback statsCheck(List<String> localCandidates, List<String> remoteCandidates,
+                                                      Consumer<Boolean> result) {
         final long token = ++revision;
-        final long start = System.nanoTime();
+        final boolean startedConnected = connected;
+        final long start = monotonicNanos.getAsLong();
+        // Copy now: later edits to the caller's lists cannot change this request.
+        final List<String> locals = localCandidates == null
+            ? Collections.<String>emptyList() : new ArrayList<String>(localCandidates);
+        final List<String> remotes = remoteCandidates == null
+            ? Collections.<String>emptyList() : new ArrayList<String>(remoteCandidates);
         return report -> {
             boolean ok;
             synchronized (this) {
+                final long elapsed = monotonicNanos.getAsLong() - start;
+                final boolean fresh = elapsed >= 0 && elapsed < 2_000_000_000L;
                 ok = false;
                 if (token == revision) {
                     revision++;
+                    // A selected-pair event may precede the final local description.
+                    // Recover from fresh local stats only, never a queued event.
+                    if (startedConnected && connected && local == null && !locals.isEmpty() && !remotes.isEmpty()
+                            && fresh) {
+                        // More than one generation may announce is refused, not ignored.
+                        RTCStats[] rows = locals.size() <= DirectICE.MAX_SDP_CANDIDATES
+                            && remotes.size() <= DirectICE.MAX_SDP_CANDIDATES ? selectedRows(report) : null;
+                        String a = rows == null ? null : recoverable(rows[0], locals);
+                        String b = rows == null ? null : recoverable(rows[1], remotes);
+                        if (a == null || b == null) close();
+                        else {
+                            try {
+                                gate.selected(a, b);
+                                if (connected && gate.verifiedDirect()) {
+                                    local = a;
+                                    remote = b;
+                                }
+                            } catch (DirectICE.Rejected error) {
+                                close();
+                            }
+                        }
+                    }
                     if (connected && local != null && remote != null && gate.verifiedDirect()) {
-                        ok = System.nanoTime() - start < 2_000_000_000L && matches(report);
+                        ok = fresh && matches(report);
                         if (!ok) close();
                     }
                 }
@@ -126,20 +181,31 @@ final class DirectRTC {
     // The prototype uses one bundled transport. Multiple or missing transports
     // cannot prove which path is carrying the data channel.
     private boolean matches(RTCStatsReport report) {
-        if (report == null || report.getStatsMap() == null) return false;
+        RTCStats[] rows = selectedRows(report);
+        return rows != null && endpoint(rows[0], local) && endpoint(rows[1], remote);
+    }
+
+    // The selected pair of the one transport, once DTLS is up. A transport
+    // without a connected state and a named cipher proves nothing.
+    private static RTCStats[] selectedRows(RTCStatsReport report) {
+        if (report == null || report.getStatsMap() == null) return null;
         Map<String,RTCStats> rows = report.getStatsMap();
         RTCStats transport = null;
         for (RTCStats row : rows.values()) {
-            if (row == null || row.getMembers() == null) return false;
+            if (row == null || row.getMembers() == null) return null;
             if (!"transport".equals(row.getType())) continue;
-            if (transport != null) return false;
+            if (transport != null) return null;
             transport = row;
         }
-        if (transport == null) return false;
+        if (transport == null) return null;
+        Object dtlsState = transport.getMembers().get("dtlsState");
+        Object cipher = transport.getMembers().get("dtlsCipher");
+        if (!"connected".equals(dtlsState) || !(cipher instanceof String) || ((String)cipher).isEmpty()) return null;
         RTCStats pair = linked(rows,transport,"selectedCandidatePairId","candidate-pair");
-        if (pair == null || !"succeeded".equals(pair.getMembers().get("state"))) return false;
-        return endpoint(linked(rows,pair,"localCandidateId","local-candidate"),local)
-            && endpoint(linked(rows,pair,"remoteCandidateId","remote-candidate"),remote);
+        if (pair == null || !"succeeded".equals(pair.getMembers().get("state"))) return null;
+        RTCStats left = linked(rows,pair,"localCandidateId","local-candidate");
+        RTCStats right = linked(rows,pair,"remoteCandidateId","remote-candidate");
+        return left == null || right == null ? null : new RTCStats[] {left, right};
     }
 
     private static RTCStats linked(Map<String,RTCStats> rows, RTCStats parent, String field, String type) {
@@ -149,18 +215,40 @@ final class DirectRTC {
         return row != null && id.equals(row.getId()) && type.equals(row.getType()) ? row : null;
     }
 
-    private static boolean endpoint(RTCStats row, String candidate) {
-        if (row == null) return false;
+    // Recovery is restricted to announced data-channel endpoints. A newly
+    // discovered prflx still requires an actual SDK pair-change event.
+    private static String recoverable(RTCStats row, List<String> candidates) {
+        for (String candidate : candidates) {
+            if (recoverable(row, candidate)) return candidate;
+        }
+        return null;
+    }
+
+    private static boolean recoverable(RTCStats row, String candidate) {
+        if (candidate == null || candidate.length() > DirectICE.MAX_CANDIDATE_BYTES) return false;
+        Object type = row.getMembers().get("candidateType");
+        if (!"host".equals(type) && !"srflx".equals(type)) return false;
+        // fields[1] is the component whether or not the "candidate:" prefix is present.
         String[] fields = candidate.split(" ");
+        return fields.length >= 8 && "1".equals(fields[1]) && endpoint(row, candidate);
+    }
+
+    private static boolean endpoint(RTCStats row, String candidate) {
+        if (row == null || candidate == null) return false;
+        String[] fields = candidate.split(" ");
+        if (fields.length < 8) return false;
         Map<String,Object> values = row.getMembers();
         Object address = values.get("address");
         if (address == null) address = values.get("ip");
         if (!(address instanceof String) || ((String)address).length() > 253) return false;
-        String normalized;
-        try { normalized = ICENegotiation.normalizedAddress((String)address); }
+        String normalized, expected;
+        try {
+            normalized = ICENegotiation.normalizedAddress((String)address);
+            expected = ICENegotiation.normalizedAddress(fields[4]);
+        }
         catch (DirectICE.Rejected invalid) { return false; }
         return fields[2].equals(values.get("protocol"))
-            && ICENegotiation.normalizedAddress(fields[4]).equals(normalized)
+            && expected.equals(normalized)
             && fields[5].equals(String.valueOf(values.get("port")))
             && fields[7].equals(values.get("candidateType"));
     }

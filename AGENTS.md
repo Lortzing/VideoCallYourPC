@@ -42,3 +42,4 @@
 - Node 的 pairTypesAllowed 只表示候选类型可接受。测试 ICE 状态时须覆盖断线回调、重新连接后的新选中对、两侧候选来源和 prflx 计数。宿主不能从远端消息推断本地选中对。
 - 用 test/native-regression.sh 汇总原生离线回归、回环传输和三端构建。加 --sdk 时需先独立取得并校验本地 SDK，回归脚本不自动联网。Apple 的统计回调必须在发起统计请求之前创建，旧请求不能覆盖重连后的状态。
 - test/rtc-apple.sh 的数据通道回归需用 sandbox-exec 限制出站网络，只交换回环候选。禁止移除沙盒或输出 SDK 原始地址。SDK 专用 prflx 兼容分支不得用于远端 SDP、trickle 或信令。
+- Android 传输统计检查用单调时钟，统计必须在两秒内返回。test/rtc-android.sh 同时验证已选中和通过已公布候选恢复两条路径，不需等待真实超时。
