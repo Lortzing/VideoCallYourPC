@@ -4,6 +4,7 @@ import Foundation
 @MainActor private final class MockScreen: ScreenConnection {
     var pending: CheckedContinuation<Data,Error>?
     var closed = false
+    var isAuthorized = true
     func send(_ bytes:Data) async throws { fatalError("sent before answer") }
     func receive() async throws -> Data {
         try await withCheckedThrowingContinuation { pending = $0 }
@@ -37,6 +38,13 @@ import Foundation
         third.prematureAck()
         for _ in 0..<100 where !third.closed { await Task.yield() }
         precondition(third.closed && call.phase == .idle)
+        let revoked = MockScreen()
+        call.startAuthenticated(revoked)
+        for _ in 0..<100 where revoked.pending == nil { await Task.yield() }
+        precondition(call.phase == .ringing)
+        revoked.isAuthorized = false
+        precondition(call.authorizedIncoming() == nil)
+        precondition(revoked.closed && call.phase == .idle)
         print("Mac pre-answer, busy and stale session checks passed")
     }
 }

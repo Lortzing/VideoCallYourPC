@@ -29,6 +29,30 @@ private final class ScreenInbox: NSObject, RTCDataChannelDelegate {
     private let gate:DirectRTC
     private let local:[String], remote:[String]
     private let valid:() -> Bool
+    private var onEnd: (() -> Void)?
+    var isAuthorized:Bool { !closed && inbox.active && valid() }
+
+    // Use only after both signed descriptions have been exchanged. The
+    // signaling lease ends independently of media once the handoff succeeds.
+    static func claim(_ id:RendezvousCall, flow:RendezvousFlow,
+                      channel:RTCDataChannel, connection:RTCPeerConnection, gate:DirectRTC,
+                      local:[String], remote:[String]) async throws -> ScreenChannel {
+        do {
+            try await flow.claim(id)
+            let link = try ScreenChannel(mac:flow.role == .mac,channel:channel,connection:connection,gate:gate,
+                local:local,remote:remote,valid:{ flow.isCurrent(id) })
+            link.onEnd = { flow.ended(id) }
+            try await link.verify()
+            return link
+        } catch {
+            flow.ended(id)
+            gate.close()
+            channel.close()
+            connection.close()
+            throw error
+        }
+    }
+
     private let inbox = ScreenInbox()
     private var stream = ScreenStream()
     private var closed = false
@@ -105,6 +129,8 @@ private final class ScreenInbox: NSObject, RTCDataChannelDelegate {
         guard !closed else { return }
         closed = true
         stream.close()
+        onEnd?()
+        onEnd = nil
         inbox.finish()
         gate.close()
         channel.delegate = nil

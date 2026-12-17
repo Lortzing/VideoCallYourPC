@@ -211,6 +211,16 @@ public struct PresenceSigner: Sendable {
     // MARK: 内部
 
     /// 只读取本机已有密钥；与固定公钥不符一律拒绝。
+    // Revalidate a pinned installation after asynchronous work. Never create a
+    // replacement key if the device was revoked, repaired or lost its key.
+    func checkedPair(peerID:String, fingerprint:Data, pairedAtMs:Int64, nowMs:Int64) throws
+        -> (mac:DeviceKeyPublic, phone:DeviceKeyPublic, key:DeviceKey) {
+        let own = try loadLocalKey()
+        let peer = try requirePeer(peerID:peerID, fingerprint:fingerprint, pairedAtMs:pairedAtMs, nowMs:nowMs)
+        guard own != peer.key else { throw PresenceError.peerKeyChanged }
+        return role == .mac ? (own,peer.key,key) : (peer.key,own,key)
+    }
+
     private func loadLocalKey() throws -> DeviceKeyPublic {
         let loaded: DeviceKeyPublic
         do {

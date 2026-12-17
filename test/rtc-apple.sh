@@ -9,19 +9,19 @@ for sdk in iphoneos macosx; do
   else platform=macos; target=arm64-apple-macos14.0; fi
   xcrun --sdk "$sdk" swiftc -typecheck -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" \
     -target "$target" -F "$(cat "$out/$platform.path")" \
-    native/{DirectICE,ICENegotiation,DirectRTC,ScreenStream}.swift native/RTC/{WebRTCBridge,ScreenChannel}.swift
+    native/{DirectICE,ICENegotiation,DirectRTC,ScreenStream,DeviceKey,TrustedPeers,Presence,SignalInput,SignedDescription,RendezvousClient,RendezvousFlow}.swift native/RTC/{WebRTCBridge,ScreenChannel}.swift
   echo "WebRTC $sdk SDK type-check passed"
 done
 framework=$(cat "$out/macos.path")
 xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos14.0 \
   -F "$framework" -framework WebRTC -Xlinker -rpath -Xlinker "$PWD/$framework" \
-  native/{DirectICE,ICENegotiation,DirectRTC,ScreenStream}.swift native/RTC/{WebRTCBridge,ScreenChannel}.swift rtc/apple/WebRTCBridgeCheck.swift -o "$out/check"
+  native/{DirectICE,ICENegotiation,DirectRTC,ScreenStream,DeviceKey,TrustedPeers,Presence,SignalInput,SignedDescription,RendezvousClient,RendezvousFlow}.swift native/RTC/{WebRTCBridge,ScreenChannel}.swift rtc/apple/WebRTCBridgeCheck.swift -o "$out/check"
 "$out/check"
 # Two local data-only peers. Refuse to run without the network sandbox.
 xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos14.0 \
   -F "$framework" -framework WebRTC -Xlinker -rpath -Xlinker "$PWD/$framework" \
-  native/{DirectICE,ICENegotiation,DirectRTC,ScreenStream}.swift native/RTC/{WebRTCBridge,ScreenChannel}.swift \
-  native/{DeviceKey,SignalInput,SignedDescription}.swift test/{SDPPartner,RTCService,RTCDataLoop}.swift -o "$out/data-loop"
+  native/{DirectICE,ICENegotiation,DirectRTC,ScreenStream,DeviceKey,TrustedPeers,Presence,SignalInput,SignedDescription,RendezvousClient,RendezvousFlow}.swift native/RTC/{WebRTCBridge,ScreenChannel}.swift \
+  -D RTC_LOOP test/{RendezvousClientCheck,SDPPartner,RTCService,RTCDataLoop}.swift -o "$out/data-loop"
 # Avoid writing any SDK network diagnostics to test logs.
 javac --release 8 -Xlint:-options -d "$out/java" android/src/{DeviceKey,Direct,DirectICE,SignalInput,SignedDescription,ScreenReceiver}.java \
   android/test/{DeviceKeyCheck,SDPPartner}.java

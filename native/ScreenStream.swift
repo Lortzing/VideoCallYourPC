@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 // One transport per authenticated call. Data([2]) is the existing in-process
 // acknowledgement. The RTC transport binds it to a specific frame on the wire.
 @MainActor protocol ScreenConnection: AnyObject {
+    var isAuthorized: Bool { get }
     func send(_ bytes:Data) async throws
     func sendScreen(_ bytes:Data, allowed:() -> Bool) async throws
     func receive() async throws -> Data
@@ -12,6 +13,7 @@ import UniformTypeIdentifiers
 }
 
 extension ScreenConnection {
+    var isAuthorized:Bool { true }
     func sendScreen(_ bytes:Data, allowed:() -> Bool) async throws {
         guard allowed() else { throw ScreenStreamError.closed }
         try await send(bytes)

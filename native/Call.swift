@@ -90,7 +90,7 @@ extension Link: ScreenConnection {}
     // Only call after authenticating the paired peer and opening a direct channel.
     // A new Mac call still requires local acceptance before capture starts.
     func startAuthenticated(_ link: ScreenConnection) {
-        guard phase == .idle else { link.close(); return }
+        guard phase == .idle, link.isAuthorized else { link.close(); return }
         current = link
         phase = .connecting
         Task {
@@ -136,12 +136,18 @@ extension Link: ScreenConnection {}
             session["CGSSessionScreenIsLocked"] as? Bool != true &&
             CGDisplayIsActive(CGMainDisplayID()) != 0 && CGDisplayIsAsleep(CGMainDisplayID()) == 0
     }
+    func authorizedIncoming() -> ScreenConnection? {
+        guard phase == .ringing, let link = current else { return nil }
+        guard link.isAuthorized else { stop(); return nil }
+        return link
+    }
     func accept() {
-        guard phase == .ringing, let link = current else { return }
+        guard let link = authorizedIncoming() else { return }
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             stop("请在系统设置允许录屏，重启应用后再试")
             return
         }
+        guard current === link, link.isAuthorized else { if current === link { stop() }; return }
         phase = .sharing
         awaitingAck = false
         message = "正在共享整个主屏幕"
@@ -157,7 +163,7 @@ extension Link: ScreenConnection {}
                 config.height = Int(Double(screen.height)*scale)
                 config.showsCursor = true
                 while current === link {
-                    guard unlocked(), CGPreflightScreenCaptureAccess(), screen.displayID == CGMainDisplayID() else { throw LinkError.invalid }
+                    guard link.isAuthorized, unlocked(), CGPreflightScreenCaptureAccess(), screen.displayID == CGMainDisplayID() else { throw LinkError.invalid }
                     if !awaitingAck {
                         let frame = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
                         guard current === link, unlocked(), CGPreflightScreenCaptureAccess(),

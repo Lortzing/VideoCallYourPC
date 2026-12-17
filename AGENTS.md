@@ -52,3 +52,5 @@
 - 画面传输见 native/ScreenStream.swift、native/RTC/ScreenChannel.swift、android/src/ScreenReceiver.java 和 rtc/android/ScreenChannel.java。Swift 与 Java 必须一致拒绝跳号、重放、错位和越界。test/screen-stream.sh 的 Mac 来电测试不可调用 accept 或真实录屏。只准向 test/SDPPartner.swift 管道发送合成图像。
 - build-native.sh --rtc 和 test/rtc-apple.sh 共用 rtc/apple/extract.sh。Apple WebRTC 桥接位于 native/RTC，由编译器按 SDK 是否存在选择。保留默认 VC1 无 SDK 构建。勿将调试包或 SDK 提交到 Git。
 - Android 转屏由 MainActivity 处理，实际进入后台仍在 onStop 释放连接。android/build.sh 核验打包后的 configChanges。DirectPeer 收包队列按最大画面的分片数计算，保留独立字节上限。test/rtc-android.sh 覆盖暂停消费时整帧突发与超限关闭。
+- N03 业务回归用 `bash test/rendezvous-client.sh`。Swift 和 Java 客户端只在显式测试配置下允许回环 HTTP。test/LiveDial.swift 与 android/test/LiveDial.java 的管道仅引导临时公钥、回环服务位置和同步信号。协商必须经过真实 /v1，禁止把私钥、请求体或响应体写到日志。
+- 一个配对使用一个 RendezvousFlow，Android 每次拨号创建独立 RendezvousDial。停止先使本地结果失效，收到的描述必须验签。换钥用宿主 replace(oldId,phoneKey) 关闭旧路由。禁止把登记、通道交接或出画面当作自动接听授权。

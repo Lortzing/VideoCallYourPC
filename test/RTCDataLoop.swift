@@ -76,21 +76,9 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         gate.close()
     }
 
-    func sendDescription(offer: Bool, to peer: Peer, service: RTCService?) throws {
-        let done = DispatchSemaphore(value:0)
-        var value: RTCSessionDescription?
-        let created: (RTCSessionDescription?, Error?) -> Void = { sdp,error in
-            if error == nil { value = sdp }
-            done.signal()
-        }
-        if offer { connection.offer(for:constraints,completionHandler:created) }
-        else { connection.answer(for:constraints,completionHandler:created) }
-        try wait(done)
-        guard let sdp = value else { throw Failure.description }
-        var success = false
-        connection.setLocalDescription(sdp) { error in success = error == nil; done.signal() }
-        try wait(done)
-        guard success else { throw Failure.description }
+    @MainActor func sendDescription(offer: Bool, to peer: Peer, service: RTCService?) async throws {
+        let sdp = try await (offer ? connection.offer(for:constraints) : connection.answer(for:constraints))
+        try await connection.setLocalDescription(sdp)
         try wait(gathered)
         guard let local = connection.localDescription else { throw Failure.description }
         let lines = local.sdp.components(separatedBy:"\r\n")
@@ -113,17 +101,15 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         guard count > 0 else { throw Failure.address }
         let filtered = RTCSessionDescription(type:local.type,sdp:allowed.joined(separator:"\r\n"))
         try gate.description(.local,sdk:filtered)
-        let packet = try signaling.send(filtered.sdp)
-        let received = try service?.exchange(packet,offer:offer) ?? packet
-        let verified = try peer.signaling.receive(received)
+        let verified: String
+        if let service { verified = try await service.exchange(filtered.sdp,offer:offer) }
+        else { verified = try peer.signaling.receive(signaling.send(filtered.sdp)) }
         guard verified == filtered.sdp else { throw Failure.description }
         let incoming = RTCSessionDescription(type:offer ? .offer : .answer,sdp:verified)
         try peer.gate.description(.remote,sdk:incoming)
         peer.remoteCandidates = verified.components(separatedBy:"\r\n")
             .filter { $0.hasPrefix("a=candidate:") }.map { String($0.dropFirst(2)) }
-        peer.connection.setRemoteDescription(incoming) { error in success = error == nil; done.signal() }
-        try wait(done)
-        guard success else { throw Failure.description }
+        try await peer.connection.setRemoteDescription(incoming)
     }
     func send(_ data:Data, to peer:Peer) throws {
         guard channel?.sendData(RTCDataBuffer(data:data,isBinary:true)) == true else { throw Failure.data }
@@ -165,7 +151,7 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         let macPublic = DeviceKeyPublic(x963:mac.publicKey.x963Representation)!
         let argument = CommandLine.arguments.dropFirst().first
         let service = argument == "--http" ? RTCService(mac,phone) : nil
-        if let service { (session,deadline) = try service.start() }
+        if let service { (session,deadline) = try await service.start() }
         let java = service == nil ? argument.map { SDPPartner(classes:$0) } : nil
         let phonePublic = try java?.start(mac:macPublic,session:session,deadline:deadline)
             ?? DeviceKeyPublic(x963:phone.publicKey.x963Representation)!
@@ -181,22 +167,19 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         guard let channel = a.connection.dataChannel(forLabel:"synthetic",configuration:RTCDataChannelConfiguration())
         else { throw Failure.setup }
         a.attach(channel)
-        try a.sendDescription(offer:true,to:b,service:service)
-        try b.sendDescription(offer:false,to:a,service:service)
-        // The signaling process must exit before either peer sends data.
-        if let service {
-            guard service.stop() else { throw Failure.setup }
-            print("Signal server stopped before data transfer")
-        }
+        try await a.sendDescription(offer:true,to:b,service:service)
+        try await b.sendDescription(offer:false,to:a,service:service)
         try a.wait(a.opened)
         try b.wait(b.opened)
         try a.verify(); try b.verify()
-        let bytes = Data((0..<16384).map { UInt8(truncatingIfNeeded:$0) })
-        try a.send(bytes,to:b)
-        try b.send(Data(bytes.reversed()),to:a)
-        try a.verify(); try b.verify()
-        print(service != nil ? "Swift/HTTP signing" : java == nil ? "Swift signaling" : "Swift/JVM signaling")
-        print("Two-way WebRTC loopback: 16 KiB each direction passed")
+        if service == nil {
+            let bytes = Data((0..<16384).map { UInt8(truncatingIfNeeded:$0) })
+            try a.send(bytes,to:b)
+            try b.send(Data(bytes.reversed()),to:a)
+            try a.verify(); try b.verify()
+            print(java == nil ? "Swift signaling" : "Swift/JVM signaling")
+            print("Two-way WebRTC loopback: 16 KiB each direction passed")
+        }
         if let java {
             var frames = ScreenStream()
             for i in 1...3 {
@@ -220,12 +203,21 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
             try java.finish()
             print("JVM reassembled and decoded three WebRTC JPEG frames")
         }
-        func screen(_ peer:Peer, mac:Bool) throws -> ScreenChannel {
+        func screen(_ peer:Peer, mac:Bool) async throws -> ScreenChannel {
             guard let channel = peer.channel else { throw Failure.setup }
+            if let service {
+                let (flow,call) = try service.side(mac:mac)
+                return try await ScreenChannel.claim(call,flow:flow,channel:channel,connection:peer.connection,
+                    gate:peer.gate,local:peer.localCandidates,remote:peer.remoteCandidates)
+            }
             return try ScreenChannel(mac:mac, channel:channel, connection:peer.connection, gate:peer.gate,
                  local:peer.localCandidates, remote:peer.remoteCandidates, valid:{ true })
         }
-        let sender = try screen(a,mac:true), receiver = try screen(b,mac:false)
+        let sender = try await screen(a,mac:true), receiver = try await screen(b,mac:false)
+        if let service {
+            guard service.stop() else { throw Failure.setup }
+            print("Native Swift HTTP handoff passed, signal server stopped before data transfer")
+        }
         defer { sender.close(); receiver.close() }
         for i in 1...3 {
             let jpeg = try syntheticJPEG(seed:i)

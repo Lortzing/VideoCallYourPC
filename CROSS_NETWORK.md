@@ -108,3 +108,14 @@ done
 - `bash test/rtc-android.sh` 在 JVM 替身中检查分片和确认都经过新统计。真实 Android Bitmap 解码、iOS 显示、跨网可达与真实屏幕统一留给项目最终验收。
 
 Android 的 MainActivity 自行处理横竖屏与窗口尺寸变化，复用原有画面和连接，按新窗口重新计算边距。真正进入后台时仍由 onStop 关闭连接。构建检查两种 APK 的配置声明，旋转时的实际显示和生命周期仍需统一真机验收。
+
+### 原生客户端与通话交接
+
+两个平台的 RendezvousClient 都使用宿主注入的服务地址、配对路由和已核对的本地身份。正式路径仅支持系统信任的 HTTPS，禁止重定向。明文 HTTP 仅供显式开启的本机回环测试。当前没有公网服务，测试没有覆盖真实 HTTPS 证书。主机登记和手机查询分别使用一次性挑战，收到的描述交给 SignedDescription 验签后才可用于 SDK。
+
+- Apple 使用 RendezvousFlow。手机 dial 后只接受自己的呼叫。Mac poll 对同一呼叫只报告一次 incoming。submit 提交本端完整描述，poll 返回已验签的对端描述。ScreenChannel.claim 在交接前重新核对服务端会话、当前设备配对和本地直连统计。交接后不依赖信令服务维持传屏。Mac 仍需本地接听，接听前和共享中检查身份。结束时先作废本地代次，在协商期限内尝试签名挂断。
+- Android 后台线程为每次拨号创建一个 RendezvousDial。dial 成功后由 ScreenChannel.answer 等待本轮 offer，使用 DirectPeer 验签、创建连接并签署 answer，重新核对会话后再交给宿主。已收帧交付前和发送确认前检查当前密钥、配对时间与记录代次。取消先调用 cancel，网络挂断和等待应放在后台线程。
+- 宿主为同一部手机更换公钥时必须调用 replace(oldId,phoneKey)，废弃旧挑战、在途协商和路由。bind 用于独立设备，新增其他可信手机不能撤销现有设备。撤销时宿主仍需关闭活跃通道并同步本地可信记录。
+- `test/rendezvous-client.sh` 用真实本机信令服务联调 Swift Mac 与普通 JVM 手机的签名协商及双向挂断。HTTP 版 `test/rtc-apple.sh` 使用生产 Swift 客户端和 ScreenChannel.claim，两端用临时身份，信令进程退出后传输合成画面。Java 与 Swift 的跨端信令、Apple 同机 SDK 传屏是两项独立证据。
+
+仍需为 App 接入安装身份初始化、可信路由分发、设备选择、待机轮询与 SDK 实例生命周期。客户端尚未在公网部署环境验收。现有 VC1 呼叫入口保持不变。

@@ -116,6 +116,16 @@ export async function listenLocal({macKey,now=Date.now}){
   routes.set(id,{phone,...mailbox(directory.bind(phone),verify)})
   return id
  }
+ // Explicit, owner-only key rotation. Binding another independent phone must
+ // never erase the other trusted phones on the same Mac.
+ function replace(oldId,phoneKey){
+  requireValid(!stopped && routes.has(oldId))
+  const next=Buffer.from(phoneKey)
+  pairedVerifier({macKey:mac,phoneKey:next})
+  for(const [id,item] of routes)if(id!==oldId)requireValid(!item.phone.equals(next))
+  revoke(oldId)
+  return bind(next)
+ }
  function revoke(id){
   const item=routes.get(id)
   if(!item)return false
@@ -151,7 +161,7 @@ export async function listenLocal({macKey,now=Date.now}){
   server.listen(0,'127.0.0.1',resolve)
  })
  const timer=setInterval(()=>{for(const item of routes.values())item.sweep()},1000)
- return {bind,revoke,url:'http://127.0.0.1:'+server.address().port+'/v1',async close(){
+ return {bind,replace,revoke,url:'http://127.0.0.1:'+server.address().port+'/v1',async close(){
   stopped=true
   clearInterval(timer)
   routes.clear()

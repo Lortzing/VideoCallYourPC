@@ -14,8 +14,7 @@ async function setup(t){
  let time=1000
  const server=await listenLocal({macKey:mac.raw,now:()=>time})
  t.after(()=>server.close())
- function pair(device=phone){
-  const id=server.bind(device.raw)
+ function pair(device=phone,id=server.bind(device.raw)){
   const c=client(server.url,id)
   function send(action,ticket,message,who=ticket.role==='mac'?mac:device){
    const input=signingInput({...ticket,message,macKey:mac.raw,phoneKey:device.raw})
@@ -106,4 +105,22 @@ test('renewing an expired Mac lease cannot resurrect a younger offer',async t=>{
  assert.ok(!(await p.poll('lookup')).call)
  await assert.rejects(p.signal(call,'phone',answer),/rejected/)
  await p.poll('dial')
+})
+
+test('explicit phone key rotation invalidates old route, call and pending polls only',async t=>{
+ const {server,pair}=await setup(t),old=pair(),otherPair=pair(other),replacement=key()
+ await old.poll('register')
+ await otherPair.poll('register')
+ const before=await old.poll('dial')
+ await old.signal(before,'mac',offer)
+ const pending=await old.challenge('lookup')
+ assert.throws(()=>server.replace(old.id,other.raw))
+ const next=pair(replacement,server.replace(old.id,replacement.raw))
+ await assert.rejects(old.send('presence',pending,Buffer.from('vcdirect-presence/1/lookup')),/rejected/)
+ await assert.rejects(old.signal(before,'phone',answer),/rejected/)
+ await assert.rejects(old.poll('register'),/rejected/)
+ assert.equal((await next.poll('lookup')).online,false)
+ assert.equal((await otherPair.poll('lookup')).online,true)
+ await next.poll('register')
+ assert.ok((await next.poll('dial')).session!==before.session)
 })
