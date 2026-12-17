@@ -215,3 +215,4 @@ Mac 来电显示已验证设备名称、授权范围及共享对象，陌生邀�
 | 2026-12-17 | N04 选中对复核 | 修复后通过合成回归 | Swift 和 Android 仅允许已公布的本侧 host、srflx，连通检查新发现的 prflx 首次出现计入 64 条上限。断线旧事件不恢复直连。Android 实际 SDK 类拒绝 PRANSWER、过时统计和候选切换后不一致的统计。Node 只给出 pairTypesAllowed。test/ice-interop.sh、test/rtc-android.sh、test/presence.sh、test/key-interop.sh 与默认三端构建通过。未做实际 ICE 媒体联调 |
 | 2026-12-17 | N04 Apple 统计与统一回归 | 纯 Swift 合成回归通过 | Apple 统计适配与原生协商共用地址规范化。test/native-regression.sh 已汇总密钥、设备记录、授权、二维码、签名、握手、临时直连、配对、在线登记、ICE 和默认三端构建。离线全套通过，SDK 链接单独验证 |
 | 2026-12-17 | N04 跨平台 SDK 核验 | test/native-regression.sh --sdk 全套通过 | Apple 和 Android 150.7871.10 发布物校验通过。iOS 与 macOS arm64 使用实际 SDK 类型检查，macOS 链接后验证离线事件，Android 使用实际 SDK 类和模拟统计并生成 dex。默认三端构建通过。桥接层位于 rtc/，尚未接入默认 App。下一步为受限回环下的 PeerConnection 和加密数据通道，不代表已有跨网通话 |
+| 2026-12-17 | N05 WebRTC 加密数据通道 | macOS 双端点回环通过 | test/RTCDataLoop.swift 用两个真实 SDK 连接双向各传输 16 KiB 合成数据。修复早到事件与 SDK 临时 prflx 差异后连跑 30 轮通过。加入 DTLS 状态和套件检查后 test/native-regression.sh --sdk 整套通过。尚未串接公网信令、打洞、跨端传输或真实屏幕 |

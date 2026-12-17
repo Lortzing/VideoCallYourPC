@@ -1,0 +1,166 @@
+import Foundation
+import WebRTC
+
+// Two SDK peers in a single sandboxed process. No media tracks, STUN or TURN.
+// All descriptions stay in memory. Only loopback addresses may be exchanged.
+private enum Failure: Error { case setup, timeout, description, address, data, stats }
+private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
+    let gate = DirectRTC()
+    let gathered = DispatchSemaphore(value:0)
+    let opened = DispatchSemaphore(value:0)
+    let received = DispatchSemaphore(value:0)
+    var connection: RTCPeerConnection!
+    var channel: RTCDataChannel?
+    var payload: Data?
+    var localCandidates = [String]()
+    var remoteCandidates = [String]()
+    let constraints = RTCMediaConstraints(mandatoryConstraints:nil,optionalConstraints:nil)
+
+    init(_ factory: RTCPeerConnectionFactory) throws {
+        super.init()
+        let config = try DirectRTC.sdkConfiguration()
+        config.tcpCandidatePolicy = .disabled
+        connection = factory.peerConnection(with:config,constraints:constraints,delegate:self)
+        guard connection != nil else { throw Failure.setup }
+    }
+
+    func peerConnection(_ pc: RTCPeerConnection, didChange state: RTCSignalingState) {}
+    func peerConnection(_ pc: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
+    func peerConnection(_ pc: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
+    func peerConnectionShouldNegotiate(_ pc: RTCPeerConnection) {}
+    func peerConnection(_ pc: RTCPeerConnection, didChange state: RTCIceConnectionState) {
+        gate.state(sdk:state)
+    }
+    func peerConnection(_ pc: RTCPeerConnection, didChange state: RTCIceGatheringState) {
+        if state == .complete { gathered.signal() }
+    }
+    func peerConnection(_ pc: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
+                        remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int32, changeReason: String) {
+        do { _ = try DirectICE.sdkPair(local:local.sdp,remote:remote.sdp) }
+        catch { gate.close() }
+    }
+    func verify() throws {
+        let done = DispatchSemaphore(value:0)
+        var result = false
+        gate.checkCurrent(connection,localCandidates:localCandidates,remoteCandidates:remoteCandidates) {
+            result = $0
+            done.signal()
+        }
+        try wait(done)
+        guard result else { throw Failure.stats }
+    }
+    func peerConnection(_ pc: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {}
+    func peerConnection(_ pc: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
+    func peerConnection(_ pc: RTCPeerConnection, didOpen channel: RTCDataChannel) {
+        attach(channel)
+    }
+    func attach(_ dc: RTCDataChannel) {
+        channel = dc
+        dc.delegate = self
+        dataChannelDidChangeState(dc)
+    }
+    func dataChannelDidChangeState(_ dc: RTCDataChannel) {
+        if dc.readyState == .open { opened.signal() }
+    }
+    func dataChannel(_ dc: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        if buffer.isBinary { payload = buffer.data }
+        received.signal()
+    }
+    func close() {
+        channel?.close()
+        connection.close()
+        gate.close()
+    }
+
+    func sendDescription(offer: Bool, to peer: Peer) throws {
+        let done = DispatchSemaphore(value:0)
+        var value: RTCSessionDescription?
+        let created: (RTCSessionDescription?, Error?) -> Void = { sdp,error in
+            if error == nil { value = sdp }
+            done.signal()
+        }
+        if offer { connection.offer(for:constraints,completionHandler:created) }
+        else { connection.answer(for:constraints,completionHandler:created) }
+        try wait(done)
+        guard let sdp = value else { throw Failure.description }
+        var success = false
+        connection.setLocalDescription(sdp) { error in success = error == nil; done.signal() }
+        try wait(done)
+        guard success else { throw Failure.description }
+        try wait(gathered)
+        guard let local = connection.localDescription else { throw Failure.description }
+        let lines = local.sdp.components(separatedBy:"\r\n")
+        guard lines.contains(where:{$0.hasPrefix("a=fingerprint:sha-256 ")}),
+              lines.contains(where:{$0.hasPrefix("m=application ") && $0.contains("DTLS/SCTP")}),
+              !lines.contains(where:{$0.hasPrefix("m=audio ") || $0.hasPrefix("m=video ")})
+        else { throw Failure.description }
+        var count = 0
+        var allowed = [String]()
+        for line in lines {
+            if line.hasPrefix("a=candidate:") {
+                let fields = line.split(separator:" ")
+                guard fields.count >= 8, fields[7] == "host" else { throw Failure.address }
+                guard ["127.0.0.1","::1"].contains(fields[4]) else { continue }
+                localCandidates.append(String(line.dropFirst(2)))
+                count += 1
+            }
+            allowed.append(line.hasPrefix("c=IN ") ? "c=IN IP4 0.0.0.0" : line)
+        }
+        guard count > 0 else { throw Failure.address }
+        let filtered = RTCSessionDescription(type:local.type,sdp:allowed.joined(separator:"\r\n"))
+        try gate.description(.local,sdk:filtered)
+        peer.remoteCandidates = localCandidates
+        try peer.gate.description(.remote,sdk:filtered)
+        peer.connection.setRemoteDescription(filtered) { error in success = error == nil; done.signal() }
+        try wait(done)
+        guard success else { throw Failure.description }
+    }
+    func send(_ data:Data, to peer:Peer) throws {
+        guard channel?.sendData(RTCDataBuffer(data:data,isBinary:true)) == true else { throw Failure.data }
+        try wait(peer.received)
+        guard peer.payload == data else { throw Failure.data }
+    }
+    func wait(_ signal: DispatchSemaphore) throws {
+        guard signal.wait(timeout:.now()+6) == .success else { throw Failure.timeout }
+    }
+}
+
+@main struct RTCDataLoop {
+    static func main() {
+        do { try run() }
+        catch {
+            print("RTC loop failed: \(error as? Failure ?? .setup)")
+            exit(1)
+        }
+    }
+    static func run() throws {
+        RTCSetMinDebugLogLevel(.none)
+        RTCInitializeSSL()
+        defer { RTCCleanupSSL() }
+        let factory = RTCPeerConnectionFactory()
+        let options = RTCPeerConnectionFactoryOptions()
+        options.ignoreLoopbackNetworkAdapter = false
+        options.ignoreEthernetNetworkAdapter = true
+        options.ignoreWiFiNetworkAdapter = true
+        options.ignoreCellularNetworkAdapter = true
+        options.ignoreVPNNetworkAdapter = true
+        options.disableNetworkMonitor = true
+        options.disableEncryption = false
+        factory.setOptions(options)
+        let a = try Peer(factory), b = try Peer(factory)
+        defer { a.close(); b.close() }
+        guard let channel = a.connection.dataChannel(forLabel:"synthetic",configuration:RTCDataChannelConfiguration())
+        else { throw Failure.setup }
+        a.attach(channel)
+        try a.sendDescription(offer:true,to:b)
+        try b.sendDescription(offer:false,to:a)
+        try a.wait(a.opened)
+        try b.wait(b.opened)
+        try a.verify(); try b.verify()
+        let bytes = Data((0..<16384).map { UInt8(truncatingIfNeeded:$0) })
+        try a.send(bytes,to:b)
+        try b.send(Data(bytes.reversed()),to:a)
+        try a.verify(); try b.verify()
+        print("Two-way WebRTC loopback: 16 KiB each direction passed")
+    }
+}

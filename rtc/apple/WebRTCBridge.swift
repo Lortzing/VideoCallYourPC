@@ -43,9 +43,15 @@ extension DirectRTC {
         }
     }
 
-    func checkCurrent(_ connection: RTCPeerConnection, result: @escaping (Bool) -> Void) {
-        let consume = statsCheck(result)
+    func checkCurrent(_ connection: RTCPeerConnection, localCandidates: [String] = [],
+                      remoteCandidates: [String] = [], result: @escaping (Bool) -> Void) {
+        let consume = statsCheck(localCandidates:localCandidates,remoteCandidates:remoteCandidates,result)
         connection.statistics { report in
+            let transports = report.statistics.values.filter { $0.type == "transport" }
+            guard transports.count == 1,
+                  transports[0].values["dtlsState"] as? String == "connected",
+                  let cipher = transports[0].values["dtlsCipher"] as? String, !cipher.isEmpty
+            else { consume(nil); return }
             let rows = report.statistics.mapValues { row in
                 Statistics(id:row.id,type:row.type,values:row.values)
             }

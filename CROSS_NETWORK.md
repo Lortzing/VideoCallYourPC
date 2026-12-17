@@ -61,6 +61,10 @@ done
 
 先用 `bash rtc/fetch.sh` 获取固定版本并校验。默认 App 不依赖下载目录。随后可用 `bash test/native-regression.sh --sdk` 运行原生回归、SDK 独立检查和默认构建。已有校验文件时可以完全离线运行。
 
-- `test/rtc-apple.sh` 按 XCFramework 清单选取 Apple 设备和桌面切片，分别检查桥接代码。在 Apple Silicon Mac 上链接测试程序，只创建配置、会话描述、候选等对象，不创建 PeerConnection。
+- `test/rtc-apple.sh` 按 XCFramework 清单选取 Apple 设备和桌面切片，分别检查桥接代码。在 Apple Silicon Mac 上链接测试程序，先检查 SDK 对象，再由 test/RTCDataLoop.swift 在限制出站网络的沙盒内创建两个 PeerConnection。只交换回环 host 候选，不创建媒体轨，不配置 STUN 或 TURN。传输前后核验本地统计中的 DTLS 状态、加密套件和实际选中对，双向各发送 16 KiB 合成数据并逐字节核对。
 - `test/rtc-android.sh` 在 JVM 中调用真实 SDK 类及合成统计对象，使用 Android 工具链转换为 dex，不启动 JNI。
-- 两端实际发送、STUN 映射、NAT 打洞、DTLS 与数据通道传输仍需单独联调。任何离线回归均不能作为公网可达的证据。
+- Mac 与手机跨端传输、STUN 映射、NAT 打洞和真实媒体仍需单独联调。任何离线回归均不能作为公网可达的证据。
+
+### 先收到候选切换事件的情况
+
+在 Apple SDK 回环中，选中对事件可能早于最终本地描述。测试只对早到事件执行格式和类型检查，不把它保留到重连后使用。连接成功后新请求的本地统计可以核对两端已经交换的候选。仅限组件 1 的 host 和 srflx，必须同时通过本轮协商记录检查。SDK 可能在检查过程中临时报告没有 raddr 与 rport 的 prflx，只有本机 SDK 事件允许同时缺少这两项。远端信令、SDP 和 trickle 仍要求两项齐全。

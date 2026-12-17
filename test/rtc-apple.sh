@@ -36,3 +36,15 @@ xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos14.0 \
   -F "$framework" -framework WebRTC -Xlinker -rpath -Xlinker "$PWD/$framework" \
   native/{DirectICE,ICENegotiation,DirectRTC}.swift rtc/apple/*.swift -o "$out/check"
 "$out/check"
+# Two local data-only peers. Refuse to run without the network sandbox.
+xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos14.0 \
+  -F "$framework" -framework WebRTC -Xlinker -rpath -Xlinker "$PWD/$framework" \
+  native/{DirectICE,ICENegotiation,DirectRTC}.swift rtc/apple/WebRTCBridge.swift \
+  test/RTCDataLoop.swift -o "$out/data-loop"
+# Avoid writing any SDK network diagnostics to test logs.
+python3 - "$out/data-loop" <<'PY'
+import subprocess,sys
+profile='(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))'
+subprocess.run(['/usr/bin/sandbox-exec','-p',profile,sys.argv[1]],
+               stderr=subprocess.DEVNULL,check=True,timeout=35)
+PY

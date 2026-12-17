@@ -233,10 +233,12 @@ final class DirectRTC {
     /// Create the callback before requesting statistics. Deliver the report to
     /// that callback so intervening path changes invalidate outstanding work.
     /// The result handler runs outside the lock once per delivery.
-    func statsCheck(_ result: @escaping (Bool) -> Void) -> (StatisticsReport?) -> Void {
+    func statsCheck(localCandidates: [String] = [], remoteCandidates: [String] = [],
+                    _ result: @escaping (Bool) -> Void) -> (StatisticsReport?) -> Void {
         lock.lock()
         revision &+= 1
         let token = revision
+        let startedConnected = connected
         lock.unlock()
         let start = clock()
         return { report in
@@ -245,6 +247,23 @@ final class DirectRTC {
             self.lock.lock()
             if token == self.revision {
                 self.revision &+= 1
+                // A selected-pair event may precede the final local description.
+                // Recover from fresh local stats only, never a queued event.
+                if startedConnected, self.connected, self.local == nil,
+                   now &- start < self.statsWindow,
+                   !localCandidates.isEmpty, !remoteCandidates.isEmpty {
+                    do {
+                        guard localCandidates.count <= DirectICE.maxSDPCandidates,
+                              remoteCandidates.count <= DirectICE.maxSDPCandidates,
+                              let (left,right) = Self.selectedRows(report),
+                              let a = localCandidates.first(where:{ Self.recoverable(left,$0) }),
+                              let b = remoteCandidates.first(where:{ Self.recoverable(right,$0) })
+                        else { throw Rejected("unverified-path") }
+                        try self.gate.selected(local:a,remote:b)
+                        self.local = a
+                        self.remote = b
+                    } catch { self.closeLocked() }
+                }
                 if self.connected, let local = self.local, let remote = self.remote,
                    self.gate.verifiedDirect {
                     ok = (now &- start) < self.statsWindow
@@ -260,18 +279,25 @@ final class DirectRTC {
     /// The prototype uses one bundled transport. Multiple or missing transports
     /// cannot prove which path is carrying the data channel.
     private static func matches(_ report: StatisticsReport?, local: String, remote: String) -> Bool {
-        guard let report else { return false }
+        guard let (left,right) = selectedRows(report) else { return false }
+        return endpoint(left,local) && endpoint(right,remote)
+    }
+
+    private static func selectedRows(_ report: StatisticsReport?) -> (Statistics,Statistics)? {
+        guard let report else { return nil }
         let rows = report.statistics
         var transport: Statistics?
         for row in rows.values where row.type == "transport" {
-            if transport != nil { return false }
+            if transport != nil { return nil }
             transport = row
         }
-        guard let transport else { return false }
+        guard let transport else { return nil }
         guard let pair = linked(rows, transport, "selectedCandidatePairId", "candidate-pair"),
-              pair.values["state"] as? String == "succeeded" else { return false }
-        return endpoint(linked(rows, pair, "localCandidateId", "local-candidate"), local)
-            && endpoint(linked(rows, pair, "remoteCandidateId", "remote-candidate"), remote)
+              pair.values["state"] as? String == "succeeded" else { return nil }
+        guard let left = linked(rows,pair,"localCandidateId","local-candidate"),
+              let right = linked(rows,pair,"remoteCandidateId","remote-candidate")
+        else { return nil }
+        return (left,right)
     }
 
     private static func linked(_ rows: [String: Statistics], _ parent: Statistics,
@@ -279,6 +305,16 @@ final class DirectRTC {
         guard let id = parent.values[field] as? String, let row = rows[id],
               id == row.id, type == row.type else { return nil }
         return row
+    }
+
+    // Recovery is restricted to announced data-channel endpoints. A newly
+    // discovered prflx still requires an actual SDK pair-change event.
+    private static func recoverable(_ row: Statistics, _ candidate: String) -> Bool {
+        guard candidate.utf8.count <= DirectICE.maxCandidateBytes,
+              let type = row.values["candidateType"] as? String,
+              type == "host" || type == "srflx",
+              candidate.split(separator:" ").dropFirst().first == "1" else { return false }
+        return endpoint(row,candidate)
     }
 
     /// The row must describe the candidate that was verified: same transport,

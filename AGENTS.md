@@ -41,3 +41,4 @@
 - test/ice-interop.sh 以同一批合成数据逐项对照 Node、Swift 与 Java，另查累计上限、断路与重选。test/rtc-android.sh 需要先运行 rtc/fetch.sh android，独立编译 SDK 适配试验，不运行 JNI 或真实网络，不改变默认 App 构建。
 - Node 的 pairTypesAllowed 只表示候选类型可接受。测试 ICE 状态时须覆盖断线回调、重新连接后的新选中对、两侧候选来源和 prflx 计数。宿主不能从远端消息推断本地选中对。
 - 用 test/native-regression.sh 汇总原生离线回归、回环传输和三端构建。加 --sdk 时需先独立取得并校验本地 SDK，回归脚本不自动联网。Apple 的统计回调必须在发起统计请求之前创建，旧请求不能覆盖重连后的状态。
+- test/rtc-apple.sh 的数据通道回归需用 sandbox-exec 限制出站网络，只交换回环候选。禁止移除沙盒或输出 SDK 原始地址。SDK 专用 prflx 兼容分支不得用于远端 SDP、trickle 或信令。

@@ -98,7 +98,14 @@ public enum DirectICE {
 
     // MARK: 候选
 
-    private static func checkCandidate(_ text: String?) throws -> String {
+    // Only the local WebRTC engine can report a peer-reflexive path before
+    // learning its base. Never use this for SDP or trickle from the network.
+    static func sdkPair(local: String?, remote: String?) throws -> Pair {
+        try Pair(localType:checkCandidate(local,fromSDK:true),
+                 remoteType:checkCandidate(remote,fromSDK:true))
+    }
+
+    private static func checkCandidate(_ text: String?, fromSDK: Bool = false) throws -> String {
         guard let text, !text.isEmpty else { throw DirectICEError.invalidInput }
         let bytes = Array(text.utf8)
         guard bytes.count <= maxCandidateBytes else { throw DirectICEError.tooLarge }
@@ -167,7 +174,7 @@ public enum DirectICE {
         let hasBasePort = seen.contains("rport")
         if type == "host" {
             if hasBase || hasBasePort { throw DirectICEError.invalidField }
-        } else if !(hasBase && hasBasePort) {
+        } else if !(hasBase && hasBasePort) && !(fromSDK && type == "prflx" && !hasBase && !hasBasePort) {
             throw DirectICEError.invalidField
         }
         if seen.contains("tcptype"), transport != "tcp" { throw DirectICEError.invalidField }

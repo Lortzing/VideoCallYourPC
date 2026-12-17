@@ -48,6 +48,15 @@ public final class DirectICE {
      * 失败抛出 Rejected，错误不含输入。
      */
     public static String checkCandidate(String text) {
+        return checkCandidate(text,false);
+    }
+
+    // Only local SDK callbacks can omit both base fields on prflx.
+    static String sdkCandidate(String text) {
+        return checkCandidate(text,true);
+    }
+
+    private static String checkCandidate(String text, boolean fromSDK) {
         if (text == null || text.length() == 0) throw fail("invalid-input");
         if (utf8Length(text) > MAX_CANDIDATE_BYTES) throw fail("too-large");
         if (hasLineBreak(text)) throw fail("line-break");
@@ -77,7 +86,8 @@ public final class DirectICE {
         // 映射候选必须有基址，host 候选不得带基址。
         boolean base = seen.contains("raddr");
         boolean basePort = seen.contains("rport");
-        if (type.equals("host") ? (base || basePort) : !(base && basePort)) throw fail("invalid-field");
+        boolean learned = fromSDK && type.equals("prflx") && !base && !basePort;
+        if (type.equals("host") ? (base || basePort) : !learned && !(base && basePort)) throw fail("invalid-field");
         if (seen.contains("tcptype") && !tokens[2].equals("tcp")) throw fail("invalid-field");
         return type;
     }

@@ -742,7 +742,41 @@ import Foundation
         check(after.count == 0, "nothing is direct after close")
     }
 
+    static func recovery() throws {
+        let rtc = try ready()
+        var accepted = false
+        rtc.statsCheck(localCandidates:[host],remoteCandidates:[host]) { accepted = $0 }(good())
+        check(accepted, "fresh stats identify an announced pair without an event")
+        let late = rtc.statsCheck(localCandidates:[host],remoteCandidates:[host]) { accepted = $0 }
+        rtc.state(.disconnected)
+        rtc.state(.connected)
+        late(good())
+        check(!accepted && !current(rtc), "old stats cannot restore after reconnect")
+        let missing = try ready()
+        missing.statsCheck(localCandidates:[host],remoteCandidates:[remoteHost]) { accepted = $0 }(good())
+        check(!accepted, "wrong endpoint")
+        dead(missing,"mismatched stats close the generation")
+        let unannounced = DirectRTC()
+        try unannounced.description(.local,kind:.offer,sdp:"v=0")
+        try unannounced.description(.remote,kind:.answer,sdp:"v=0")
+        unannounced.state(.connected)
+        unannounced.statsCheck(localCandidates:[host],remoteCandidates:[host]) { accepted = $0 }(good())
+        check(!accepted,"supplying an unannounced candidate cannot create trust")
+        let mapped = try ready()
+        mapped.statsCheck(localCandidates:[prflx],remoteCandidates:[host]) { accepted = $0 }(discoveredReport())
+        check(!accepted,"no implicit prflx from unverified input")
+    }
+
     static func main() throws {
+        let transient = "candidate:3 1 udp 1845501695 203.0.113.7 40010 typ prflx"
+        let pair = try DirectICE.sdkPair(local:host,remote:transient)
+        check(pair.remoteType == "prflx","SDK transient prflx")
+        check((try? DirectICE.assertDirectCandidate(transient)) == nil,"wire base required")
+        for invalid in [transient + " rport 0", transient + " raddr 192.0.2.1",
+                        transient.replacingOccurrences(of:"prflx",with:"srflx")] {
+            check((try? DirectICE.sdkPair(local:host,remote:invalid)) == nil,"incomplete base refused")
+        }
+        try recovery()
         try configuration()
         try descriptionOrder()
         try candidates()

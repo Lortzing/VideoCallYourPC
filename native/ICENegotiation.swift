@@ -95,7 +95,7 @@ final class ICENegotiation {
         try check {
             guard totals.count == 2 else { throw Failure.incomplete }
             guard let local, let remote else { throw DirectICEError.invalidInput }
-            let pair = try DirectICE.assertDirectCandidatePair(local: local, remote: remote)
+            let pair = try DirectICE.sdkPair(local: local, remote: remote)
             try admit(.local, local, pair.localType)
             try admit(.remote, remote, pair.remoteType)
             guard ready else { return }

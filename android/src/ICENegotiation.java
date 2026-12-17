@@ -97,9 +97,8 @@ final class ICENegotiation {
         String localType, remoteType;
         try {
             // 无论是否 ready 都先做策略检查：relay 与非法候选始终关闭整轮。
-            String[] types = DirectICE.selectedPairTypes(local, remote);
-            localType = types[0];
-            remoteType = types[1];
+            localType = DirectICE.sdkCandidate(local);
+            remoteType = DirectICE.sdkCandidate(remote);
         } catch (RuntimeException error) {
             close();
             throw error;

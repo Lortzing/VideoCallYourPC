@@ -322,6 +322,15 @@ public final class ICENegotiationCheck {
 
     public static void main(String[] args) {
         budgetAndLifecycle();
+        String transientPeer = HOST.replace("typ host","typ prflx");
+        check("prflx".equals(DirectICE.sdkCandidate(transientPeer)));
+        try { DirectICE.checkCandidate(transientPeer); throw new AssertionError(); }
+        catch (DirectICE.Rejected expected) { check("invalid-field".equals(expected.code())); }
+        for (String invalid : new String[]{transientPeer + " rport 0",transientPeer + " raddr 192.0.2.1",
+                transientPeer.replace("prflx","srflx")}) {
+            try { DirectICE.sdkCandidate(invalid); throw new AssertionError(); }
+            catch (DirectICE.Rejected expected) { check("invalid-field".equals(expected.code())); }
+        }
         readiness();
         announcement();
         sdpAndTrickle();
