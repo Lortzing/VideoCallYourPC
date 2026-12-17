@@ -40,14 +40,14 @@ xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos14.0 \
 xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos14.0 \
   -F "$framework" -framework WebRTC -Xlinker -rpath -Xlinker "$PWD/$framework" \
   native/{DirectICE,ICENegotiation,DirectRTC}.swift rtc/apple/WebRTCBridge.swift \
-  native/{DeviceKey,SignalInput,SignedDescription}.swift test/{SDPPartner,RTCDataLoop}.swift -o "$out/data-loop"
+  native/{DeviceKey,SignalInput,SignedDescription}.swift test/{SDPPartner,RTCService,RTCDataLoop}.swift -o "$out/data-loop"
 # Avoid writing any SDK network diagnostics to test logs.
 javac --release 8 -Xlint:-options -d "$out/java" android/src/{DeviceKey,Direct,DirectICE,SignalInput,SignedDescription}.java \
   android/test/{DeviceKeyCheck,SDPPartner}.java
 python3 - "$out/data-loop" "$out/java" <<'PY'
 import subprocess,sys
 profile='(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))'
-for args in [[],[sys.argv[2]]]:
+for args in [["--http"],[],[sys.argv[2]]]:
     subprocess.run(['/usr/bin/sandbox-exec','-p',profile,sys.argv[1],*args],
                stderr=subprocess.DEVNULL,check=True,timeout=35)
 PY

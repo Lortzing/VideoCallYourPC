@@ -134,7 +134,7 @@ export function signingInput({protocol=PROTOCOL,role,macKey,phoneKey,session,exp
 
 // JSON.parse keeps the last of duplicate keys. Reject such text so that no
 // other parser can read a different message from the same signed bytes.
-function hasDuplicateKeys(text){
+export function hasDuplicateKeys(text){
  const scopes=[]
  for(let i=0;i<text.length;i++){
   const ch=text[i]

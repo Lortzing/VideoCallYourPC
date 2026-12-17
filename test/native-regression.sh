@@ -22,6 +22,7 @@ for script in android/test-device-key android/test-qr test/key-interop test/trus
 done
 if [[ ${1:-} == --sdk ]]; then
   bash test/rtc-android.sh
+  bash android/build.sh --rtc
   bash test/rtc-apple.sh
 fi
 bash build-native.sh

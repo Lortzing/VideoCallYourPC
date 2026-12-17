@@ -12,15 +12,41 @@ zxing="$zxing_dir/core-3.5.4.jar"
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-javac --release 8 -classpath "$platform:$zxing" -d "$tmp/classes" android/src/*.java
-"$tools/d8" --min-api 26 --lib "$platform" --output "$tmp" "$tmp"/classes/com/lortzing/videocall/*.class "$zxing"
+apk="$out/VideoCallYourPC.apk"
+sources=(android/src/*.java)
+libs=("$zxing")
+classpath="$platform:$zxing"
+case "${1:-}" in
+  --rtc)
+    apk="$out/VideoCallYourPC-rtc.apk"
+    aar=.local/rtc/150.7871.10/maven.aar
+    echo "a7fce0bd117e52e7dcf5f89a8a706ff4b7c03fb54f496fb404a03f87b215e343  $aar" | shasum -a 256 -c -
+    unzip -q "$aar" classes.jar 'jni/*/*.so' -d "$tmp"
+    mv "$tmp/jni" "$tmp/lib"
+    for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+      test -s "$tmp/lib/$abi/libjingle_peerconnection_so.so"
+    done
+    sources+=(rtc/android/DirectRTC.java)
+    libs+=("$tmp/classes.jar")
+    classpath="$classpath:$tmp/classes.jar"
+    ;;
+  "") ;;
+  *) echo 'Usage: android/build.sh [--rtc]' >&2; exit 2 ;;
+esac
+javac --release 8 -classpath "$classpath" -d "$tmp/classes" "${sources[@]}"
+"$tools/d8" --min-api 26 --lib "$platform" --output "$tmp" "$tmp"/classes/com/lortzing/videocall/*.class "${libs[@]}"
 "$tools/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml -o "$tmp/app.apk"
 mkdir -p "$tmp/assets/zxing"
 cp "$zxing_dir/LICENSE" "$zxing_dir/NOTICE" "$tmp/assets/zxing/"
 (cd "$tmp" && zip -q app.apk classes.dex assets/zxing/{LICENSE,NOTICE})
-"$tools/zipalign" -f 4 "$tmp/app.apk" "$tmp/aligned.apk"
+if [[ -d "$tmp/lib" ]]; then
+  (cd "$tmp" && zip -q -0 app.apk lib/*/*.so)
+fi
+"$tools/zipalign" -P 16 -f 4 "$tmp/app.apk" "$tmp/aligned.apk"
 if [[ ! -f "$out/debug.jks" ]]; then
   keytool -genkeypair -keystore "$out/debug.jks" -storepass android -keypass android -alias debug -keyalg RSA -validity 365 -dname CN=LocalDebug
 fi
-"$tools/apksigner" sign --ks "$out/debug.jks" --ks-pass pass:android --out "$out/VideoCallYourPC.apk" "$tmp/aligned.apk"
-"$tools/apksigner" verify --verbose "$out/VideoCallYourPC.apk"
+"$tools/apksigner" sign --ks "$out/debug.jks" --ks-pass pass:android --out "$tmp/signed.apk" "$tmp/aligned.apk"
+"$tools/apksigner" verify --verbose "$tmp/signed.apk"
+"$tools/zipalign" -c -P 16 4 "$tmp/signed.apk"
+mv "$tmp/signed.apk" "$apk"

@@ -75,7 +75,7 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         gate.close()
     }
 
-    func sendDescription(offer: Bool, to peer: Peer) throws {
+    func sendDescription(offer: Bool, to peer: Peer, service: RTCService?) throws {
         let done = DispatchSemaphore(value:0)
         var value: RTCSessionDescription?
         let created: (RTCSessionDescription?, Error?) -> Void = { sdp,error in
@@ -113,7 +113,8 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         let filtered = RTCSessionDescription(type:local.type,sdp:allowed.joined(separator:"\r\n"))
         try gate.description(.local,sdk:filtered)
         let packet = try signaling.send(filtered.sdp)
-        let verified = try peer.signaling.receive(packet)
+        let received = try service?.exchange(packet,offer:offer) ?? packet
+        let verified = try peer.signaling.receive(received)
         guard verified == filtered.sdp else { throw Failure.description }
         let incoming = RTCSessionDescription(type:offer ? .offer : .answer,sdp:verified)
         try peer.gate.description(.remote,sdk:incoming)
@@ -156,12 +157,15 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         options.disableEncryption = false
         factory.setOptions(options)
         let mac = P256.Signing.PrivateKey(), phone = P256.Signing.PrivateKey()
-        let session = SymmetricKey(size:.bits256).withUnsafeBytes { bytes in
+        var session = SymmetricKey(size:.bits256).withUnsafeBytes { bytes in
             bytes.map { String(format:"%02x",$0) }.joined()
         }
-        let deadline = UInt64(Date().timeIntervalSince1970 * 1000) + 30000
+        var deadline = UInt64(Date().timeIntervalSince1970 * 1000) + 30000
         let macPublic = DeviceKeyPublic(x963:mac.publicKey.x963Representation)!
-        let java = CommandLine.arguments.dropFirst().first.map { SDPPartner(classes:$0) }
+        let argument = CommandLine.arguments.dropFirst().first
+        let service = argument == "--http" ? RTCService(mac,phone) : nil
+        if let service { (session,deadline) = try service.start() }
+        let java = service == nil ? argument.map { SDPPartner(classes:$0) } : nil
         let phonePublic = try java?.start(mac:macPublic,session:session,deadline:deadline)
             ?? DeviceKeyPublic(x963:phone.publicKey.x963Representation)!
         func signer(_ role: SignalInput.Role, _ key: P256.Signing.PrivateKey) throws -> SignedDescription {
@@ -176,8 +180,13 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         guard let channel = a.connection.dataChannel(forLabel:"synthetic",configuration:RTCDataChannelConfiguration())
         else { throw Failure.setup }
         a.attach(channel)
-        try a.sendDescription(offer:true,to:b)
-        try b.sendDescription(offer:false,to:a)
+        try a.sendDescription(offer:true,to:b,service:service)
+        try b.sendDescription(offer:false,to:a,service:service)
+        // The signaling process must exit before either peer sends data.
+        if let service {
+            guard service.stop() else { throw Failure.setup }
+            print("Signal server stopped before data transfer")
+        }
         try a.wait(a.opened)
         try b.wait(b.opened)
         try a.verify(); try b.verify()
@@ -185,7 +194,7 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         try a.send(bytes,to:b)
         try b.send(Data(bytes.reversed()),to:a)
         try a.verify(); try b.verify()
-        print(java == nil ? "Swift signaling" : "Swift/JVM signaling")
+        print(service != nil ? "Swift/HTTP signing" : java == nil ? "Swift signaling" : "Swift/JVM signaling")
         print("Two-way WebRTC loopback: 16 KiB each direction passed")
     }
 }

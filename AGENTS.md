@@ -45,3 +45,5 @@
 - Android 传输统计检查用单调时钟，统计必须在两秒内返回。test/rtc-android.sh 同时验证已选中和通过已公布候选恢复两条路径，不需等待真实超时。
 - N05 完整会话描述先用 SignalInput 对原始 message 验签再解析。test/ice-interop.sh 含 Swift 与 Node 对照，test/rtc-apple.sh 的两个 SDK 端点交换已签名的真实 SDP。记录仅允许固定阶段与通过情况，禁止打印签名、密钥和 SDP。
 - test/SDPPartner.swift 与 android/test/SDPPartner.java 是仅供回环测试的跨语言签名伙伴，由 test/rtc-apple.sh 启动。不得将管道中的任何内容写入文件或终端，也不得向生产 App 引入这个测试伙伴。
+- direct/rendezvous.js 仅供回环联调。test/presence.sh 覆盖 HTTP 认证与过期，test/rtc-apple.sh 通过 test/RTCService.swift 和 test/rtc-service.js 验证签名描述交换。不得把测试公钥管道或明文 HTTP 用于公网。只允许固定阶段输出，禁止记录路由标识、请求体和响应体。
+- android/build.sh --rtc 仅构建本地实验 APK，不能包含测试伙伴。检查四个 ABI、zipalign 及签名。不得从 ICE host 推断用户自行安装的组网工具底层路径。

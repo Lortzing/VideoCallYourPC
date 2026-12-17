@@ -68,3 +68,16 @@ done
 ### 先收到候选切换事件的情况
 
 在 Apple SDK 回环中，选中对事件可能早于最终本地描述。测试只对早到事件执行格式和类型检查，不把它保留到重连后使用。连接成功后新请求的本地统计可以核对两端已经交换的候选。仅限组件 1 的 host 和 srflx，必须同时通过本轮协商记录检查。SDK 可能在检查过程中临时报告没有 raddr 与 rport 的 prflx，只有本机 SDK 事件允许同时缺少这两项。远端信令、SDP 和 trickle 仍要求两项齐全。
+
+### 本机信令与直连的边界
+
+`direct/rendezvous.js` 的 `listenLocal({macKey})` 只在 IPv4 回环随机端口启动。宿主从已确认的配对取得两端公钥，调用 `bind(phoneKey)` 得到该代配对的路由标识。重配生成新标识，撤销用 `revoke(id)`，退出用 `await close()`。无公开登记接口。公网版本仍需独立解决 HTTPS、可信登记和撤销同步、限流以及服务发现，不能直接把本机监听地址改为公网地址。
+
+所有操作使用 POST /v1 和 application/json。请求含 id、action，challenge 另带 operation，presence 与 signal 另带 packet。packet 中签名与原始消息用标准 Base64，其余字段见 direct/signed-session.js。仅在内存中保留当前一次协商。
+
+1. Mac 签名 register 保持 90 秒在线。手机签名 lookup 查在线状态，dial 发起 30 秒协商。每次轮询重新申请一次性 15 秒挑战。
+2. Mac 再次 register 取得待接来电。Mac 发送签名 offer，手机用 lookup 取回。手机发送签名 answer，Mac 用 register 取回。两端必须自行验签，授权仍由 Mac 决定。
+3. 服务只收单个数据通道的完整描述和签名挂断。HTTP 回环用例在传输前停止信令进程，随后再次核验直连和收发结果。协商期结束、下线、撤销或重配后不再提供旧描述。在线登记和协商不承载屏幕与音频，也不代表来电已经接听。
+4. 双端交换数据前核对本地 ICE 和 DTLS 统计。若系统使用 ZeroTier、Tailscale 等虚拟网络，应用层的 host 候选无法证明底层隧道没有中继。底层路径需从组网工具查询，不能用虚拟 IP 可达推定。
+
+`bash android/build.sh --rtc` 生成独立的本地调试包 `.local/android/VideoCallYourPC-rtc.apk`，校验固定 Maven AAR，打入四个 ABI 的 JNI 库并检查 APK 签名和对齐。默认构建和现有 VC1 入口保持独立。SDK 二进制的第三方声明和许可清单须在分发前核对，仓库不发布调试包。

@@ -86,12 +86,13 @@ function createPresence({macKey,phoneKey,now=Date.now}={},busy){
   if(!call)fail('no-call')
   return call.receive(envelope)
  }
- const api=Object.freeze({challenge,receive,negotiate,close})
- return {api,active(){
+ function active(){
   if(closed)return false
   tick()
   return call!==null
- }}
+ }
+ const api=Object.freeze({challenge,receive,negotiate,close,active})
+ return {api,active}
 }
 
 // Local control plane for a single Mac. Only the trusted owner may bind

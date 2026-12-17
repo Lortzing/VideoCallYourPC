@@ -219,3 +219,5 @@ Mac 来电显示已验证设备名称、授权范围及共享对象，陌生邀�
 | 2026-12-17 | N04 Android 统计恢复 | SDK 合成统计与 D8 通过 | 支持无选中事件时从本轮已交换候选恢复。核验 DTLS 状态、套件、唯一传输与选中端点。注入单调时钟复核回退、恰好两秒、提前一纳秒和逾期。拒绝过期回调、未公布候选与错误地址。尚未启动真实 Android JNI |
 | 2026-12-17 | N03、N05 设备签名与真实协商 | Swift 两端本地回环通过 | Mac 角色签发完整 offer，手机角色验签后返回签名 answer。双方通过验签后才设置远端描述。test/ice-interop.sh 另用合成描述核对 Node 验签、重放、篡改、过期及角色绑定。三端默认构建通过。使用内存临时密钥，持久身份、跨端联调和公网寻址待接入 |
 | 2026-12-17 | N03、N05 Android Java 签名与 Swift 联调 | test/native-regression.sh --sdk 通过 | Java 签名描述 242 项检查通过。Swift/Swift、Swift/JVM 两种信令均成功建立加密回环通道，双向各 16 KiB 内容一致。Java 在验签、签名后再查期限。WebRTC 引擎仍为 macOS 双实例，尚无 Android JNI 或跨网打洞证据。三端构建通过 |
+| 2026-12-17 | N03、N05 回环 HTTP 信令 | 本地 SDK 回归通过 | 已配对 Swift 与 JVM 通过本机 HTTP 完成签名登记、查询、拨号和下线。另用同一台 Mac 上的两个 SDK 端点经同一服务交换签名 offer 和 answer，信令进程退出后直连传输双向各 16 KiB。覆盖重放、忙线、租约过期、撤销、重配和中继拒绝。无公网部署、真实媒体及跨网验收 |
+| 2026-12-17 | N04 Android SDK 打包 | 实验包构建通过 | android/build.sh --rtc 打包 WebRTC Java 类和四个 ABI 的 JNI 库，v2、v3 签名与 zipalign 检查通过。默认 App 使用原有入口，未运行 Android JNI |
