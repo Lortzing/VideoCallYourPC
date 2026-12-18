@@ -1,17 +1,22 @@
 import Foundation
+import CryptoKit
 
 /// Called after listen/connect. A nil decision means explicit refusal.
 /// The confirmation callback runs in its own task while the channel is watched for the peer,
 /// so it must dismiss on cancellation and expiry and return promptly once cancelled.
 ///
-/// `run` and `exchange` are the ordinary VCP2 pairing: one handshake, local registration, close.
-/// `runWithEnrollment` and `exchangeWithEnrollment` are the opt-in variant: after both sides have
-/// confirmed and this side has registered the peer, and before the channel is closed, the Mac
-/// obtains one enrollment challenge from the injected provider and sends it as a single frame
-/// over the same encrypted pairing channel; the phone receives it. A failed handoff never
-/// undoes the registration: the result carries the registered peer and marks the route unavailable.
+/// `run` and `exchange` are the ordinary VCP2 pairing: one handshake, both accepts, one signed
+/// final confirmation from each side, local registration, close.
+/// `runWithEnrollment` and `exchangeWithEnrollment` are the opt-in variant: after registration and
+/// before the channel is closed, the Mac obtains one enrollment challenge from the injected provider
+/// and sends it as a single frame over the same encrypted pairing channel; the phone validates it and
+/// answers with an acknowledgement. A failed handoff never undoes the registration: the result
+/// carries the registered peer and marks the route unavailable.
+///
+/// Registration requires the peer's final confirmation. A peer that only sends its accept (an older
+/// build) is refused; there is no downgrade.
 enum PairingSession {
-    enum Failure: Error { case refused, unexpectedStep, invalidTimeout }
+    enum Failure: Error { case refused, unexpectedStep, invalidTimeout, invalidConfirmation }
 
     // MARK: 登记交接
 
@@ -33,7 +38,7 @@ enum PairingSession {
         case receiveFailed
         /// 等待帧超时。
         case timedOut
-        /// 帧格式不对，或期限不在 now < 期限 <= now + 15000 之内。
+        /// 帧格式不对，或期限不在 now < 期限 <= now + 15000 之内；或手机的确认与这一帧不匹配。
         case invalidFrame
         /// 本轮任务在交接期间被取消。
         case cancelled
@@ -61,8 +66,17 @@ enum PairingSession {
     static let enrollmentPrefix = "VCER1"
     /// 挑战期限最长比现在晚这么多毫秒。
     static let enrollmentLifetimeMs: Int64 = 15_000
-    /// provider 和等待帧的默认时限，秒。
+    /// provider 和手机等待帧的默认时限，秒。
     static let enrollmentTimeout: TimeInterval = 10
+    /// 确认帧前缀，含分隔符；帧里只出现这一处。
+    static let finalPrefix = "VCFC1|"
+    static let finalDomain = "vcypc-final/1"
+    /// 等待对端最终确认的时限，秒。
+    static let finalConfirmTimeout: TimeInterval = 10
+    /// 确认收到挑战的前缀，含分隔符；帧里只出现这一处。
+    static let ackPrefix = "VCACK1|"
+    /// Mac 等待手机确认收到挑战的时限，秒。
+    static let ackTimeout: TimeInterval = 3
 
     // MARK: 普通配对
 
@@ -80,8 +94,23 @@ enum PairingSession {
                          confirm: @escaping (String) async throws -> String?) async throws -> TrustedPeer {
         defer { channel.close() }
         return try await withTaskCancellationHandler(operation: {
-            try await negotiate(channel, key: key, signer: signer, store: store, name: name,
-                                repairing: repairing, confirm: confirm)
+            let state = try await handshake(channel, key: key, signer: signer, repairing: repairing)
+            try Task.checkCancellation()
+            let inbox = Inbox(channel: channel)
+            do {
+                _ = try await settle(state, channel: channel, inbox: inbox, signer: signer, confirm: confirm)
+                try Task.checkCancellation()
+                guard state.status().state == .verified else { throw Failure.refused }
+                let peer = try store.register(state, name: name,
+                                              mode: repairing == nil ? .newDevice : .explicitRepair)
+                channel.close()
+                await inbox.finish()
+                return peer
+            } catch {
+                channel.close()
+                await inbox.finish()
+                throw error
+            }
         }, onCancel: { channel.close() })
     }
 
@@ -91,8 +120,8 @@ enum PairingSession {
     /// - Parameters:
     ///   - nowMs: 注入的当前时间，毫秒。交接前后都用它核对期限。
     ///   - provider: 只由 Mac 提供。登记成功后以已登记的对端调用，返回要发送的挑战。
-    ///   - timeout: provider 和等待帧的时限，秒。
-    /// 握手、确认或登记失败照常抛错（此时没有入库）；入库之后交接失败只标记路由不可用。
+    ///   - timeout: provider 和手机等待帧的时限，秒。
+    /// 握手、确认、最终确认或登记失败照常抛错（此时没有入库）；入库之后交接失败只标记路由不可用。
     static func runWithEnrollment(_ channel: PairingTransport, key: DeviceKey, store: TrustedPeerStore,
                                   name: String, repairing: DeviceKeyPublic? = nil,
                                   nowMs: @escaping @Sendable () -> Int64,
@@ -119,39 +148,28 @@ enum PairingSession {
         return try await withTaskCancellationHandler(operation: {
             let state = try await handshake(channel, key: key, signer: signer, repairing: repairing)
             try Task.checkCancellation()
-            let trailing = try await settle(state, channel: channel, confirm: confirm, enrollment: true)
+            let inbox = Inbox(channel: channel)
             do {
+                _ = try await settle(state, channel: channel, inbox: inbox, signer: signer, confirm: confirm)
                 try Task.checkCancellation()
                 guard state.status().state == .verified else { throw Failure.refused }
                 let peer = try store.register(state, name: name,
                                               mode: repairing == nil ? .newDevice : .explicitRepair)
                 // 已入库：交接失败只标记路由不可用，不抛错，不撤销登记。
-                let handoff = await handOff(channel, trailing: trailing, peer: peer, nowMs: nowMs,
+                let handoff = await handOff(channel, inbox: inbox, peer: peer, nowMs: nowMs,
                                             provider: provider, timeout: timeout)
                 channel.close()
-                if let trailing { await trailing.finish() }
+                await inbox.finish()
                 return Enrollment(peer: peer, handoff: handoff)
             } catch {
                 channel.close()
-                if let trailing { await trailing.finish() }
+                await inbox.finish()
                 throw error
             }
         }, onCancel: { channel.close() })
     }
 
     // MARK: 握手编排（两种配对共用）
-
-    private static func negotiate(_ channel: PairingTransport, key: DeviceKeyPublic,
-                                  signer: @escaping PairingHandshake.Signer, store: TrustedPeerStore,
-                                  name: String, repairing: DeviceKeyPublic?,
-                                  confirm: @escaping (String) async throws -> String?) async throws -> TrustedPeer {
-        let state = try await handshake(channel, key: key, signer: signer, repairing: repairing)
-        try Task.checkCancellation()
-        _ = try await settle(state, channel: channel, confirm: confirm, enrollment: false)
-        try Task.checkCancellation()
-        guard state.status().state == .verified else { throw Failure.refused }
-        return try store.register(state, name:name, mode:repairing == nil ? .newDevice : .explicitRepair)
-    }
 
     /// 认证并交换 invite、offer、answer、reveal；返回停在确认前的握手状态。
     private static func handshake(_ channel: PairingTransport, key: DeviceKeyPublic,
@@ -177,216 +195,204 @@ enum PairingSession {
         return state
     }
 
-    // MARK: 确认阶段
+    // MARK: 唯一读者
 
-    private enum Event: @unchecked Sendable {
+    /// 确认阶段起的唯一读者：同一时间最多有一次读取任务，发起只在这里。
+    /// 任务在被消费之前不会被替换，也不会再起第二个读者；没有队列，不会堆积。
+    private final class Inbox: @unchecked Sendable {
+        private let channel: PairingTransport
+        private let lock = NSLock()
+        private var pending: Task<Data, Error>?
+        private var closed = false
+
+        init(channel: PairingTransport) { self.channel = channel }
+
+        /// 当前这一次读取：已有就原样返回，没有才发起。
+        func read() -> Task<Data, Error> {
+            lock.withLock {
+                if let pending { return pending }
+                let task = Task { [channel] in try await channel.receive() }
+                pending = task
+                return task
+            }
+        }
+
+        /// 这一次读取已经由调用方消费，可以发起下一次。
+        func consumed() {
+            lock.withLock { pending = nil }
+        }
+
+        /// 本轮结束：放弃未消费的读取并等它退出。调用前通道须已关闭。
+        func finish() async {
+            let task: Task<Data, Error>? = lock.withLock {
+                closed = true
+                let task = pending
+                pending = nil
+                return task
+            }
+            task?.cancel()
+            if let task { _ = await task.result }
+        }
+    }
+
+    // MARK: 确认阶段与最终确认
+
+    private enum Event {
         case local(String?)
-        case peer(Data)
-        case failure(Error)
+        case message(Data)
     }
 
     private enum Step {
         /// 两条 accept 都还没到。
         case awaitingFirst
-        /// 本端已确认，等对端的那一条消息。
-        case awaitingPeer
         /// 对端已接受，等本端明确确认。
         case awaitingLocal
+        /// 本端已确认，等对端的 accept。
+        case awaitingPeer
+        /// 两条 accept 都验过、本端确认帧已发出，等对端的确认帧。
+        case awaitingFinal
     }
 
-    /// 一次性开关：读取者拿到对端第一条消息后停在这里。
-    /// open 之后继续读通道（只为发现对端随后断开）；stop 之后直接结束，不再读。
-    private final class Watch: @unchecked Sendable {
-        private let lock = NSLock()
-        private var state = 0
-        private var waiter: CheckedContinuation<Bool, Never>?
-
-        func open() { resume(true) }
-        func stop() { resume(false) }
-
-        private func resume(_ value: Bool) {
-            lock.lock()
-            guard state == 0 else {
-                lock.unlock()
-                return
-            }
-            state = value ? 1 : 2
-            let waiter = self.waiter
-            self.waiter = nil
-            lock.unlock()
-            waiter?.resume(returning: value)
-        }
-
-        /// true：继续读；false：已被停止。
-        func wait() async -> Bool {
-            await withCheckedContinuation { continuation in
-                lock.lock()
-                if state != 0 {
-                    lock.unlock()
-                    continuation.resume(returning: state == 1)
-                } else {
-                    waiter = continuation
-                    lock.unlock()
-                }
-            }
-        }
-    }
-
-    /// 读取者在对端 accept 之后读到的那一条消息。普通配对不会用它；登记交接时它就是交接帧。
-    private final class Tail: @unchecked Sendable {
-        private let lock = NSLock()
-        private var stored: Result<Data, Error>?
-        private var waiter: CheckedContinuation<Data, Error>?
-
-        func fire(_ value: Result<Data, Error>) {
-            lock.lock()
-            guard stored == nil else {
-                lock.unlock()
-                return
-            }
-            stored = value
-            let waiter = self.waiter
-            self.waiter = nil
-            lock.unlock()
-            waiter?.resume(with: value)
-        }
-
-        func take() async throws -> Data {
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    lock.lock()
-                    if let stored {
-                        lock.unlock()
-                        continuation.resume(with: stored)
-                    } else {
-                        waiter = continuation
-                        lock.unlock()
-                    }
-                }
-            } onCancel: {
-                fire(.failure(CancellationError()))
-            }
-        }
-    }
-
-    /// 确认阶段留下的读取任务：它可能正停在一次读取上（对端先接受的情形），结果交给 next()。
-    private final class Trailing: @unchecked Sendable {
-        private let task: Task<Void, Never>
-        private let tail: Tail
-
-        init(task: Task<Void, Never>, tail: Tail) {
-            self.task = task
-            self.tail = tail
-        }
-
-        func next() async throws -> Data { try await tail.take() }
-
-        /// 通道关闭之后调用：等读取任务退出。
-        func finish() async {
-            task.cancel()
-            _ = await task.result
-        }
-    }
-
-    /// 等待本端确认的同时监听对端。线协议不变：仍是 reveal 之后两条 accept 交叉，或一条 reject。
+    /// 等待本端确认、交换两条 accept、再交换最终确认。线协议不变：仍是 reveal 之后两条 accept 交叉，或一条 reject。
     /// - 对端拒绝或连接断开：本轮立即结束，本端确认回调被取消，不登记。
     /// - 对端先接受：确认提示保留，仍要等本端明确确认后才发送 accept；已读到的 accept 不重读，
-    ///   读取者继续读通道只为发现对端随后断开。
-    /// - 本端先确认：发送 accept，再处理对端的那一条消息；本端已确认时读取者不再预读。
-    /// 握手状态只在下面这一个串行循环里读写；从确认阶段起通道只有一个读取者。
-    /// 任何出口都会取消并等待本端确认任务结束；confirm 回调被取消后不返回，本方法就无法返回。
-    /// 普通配对在成功时关闭通道；登记交接在成功时保留通道，把读取任务交还给调用方。
-    private static func settle(_ state: PairingHandshake, channel: PairingTransport,
-                               confirm: @escaping (String) async throws -> String?,
-                               enrollment: Bool) async throws -> Trailing? {
+    ///   期间继续监听只为发现对端随后断开或拒绝。
+    /// - 两条 accept 都验过之后各发一帧确认；收到并验过对端的确认才允许登记。
+    ///   这时先收到对端在 accept 之后签发的合法拒绝：送进握手状态并拒绝。断开、超时、签名不合法都不登记。
+    /// 同一次读取贯穿竞争和随后的阶段：本端先决定时，这次读取留给下一个状态消费，不会丢帧。
+    /// 握手状态只在本方法里读写。返回两条 accept 的完整帧：Mac 的在前，手机的在后。
+    private static func settle(_ state: PairingHandshake, channel: PairingTransport, inbox: Inbox,
+                               signer: @escaping PairingHandshake.Signer,
+                               confirm: @escaping (String) async throws -> String?) async throws -> (Data, Data) {
         let code = try state.checkCode()
         let callback = UncheckedSendable(value: confirm)
-        let watch = Watch()
-        let tail = Tail()
-        let (stream, continuation) = AsyncStream<Event>.makeStream()
-        let local = Task { () -> Void in
-            do { continuation.yield(.local(try await callback.value(code))) }
-            catch { continuation.yield(.failure(error)) }
-        }
-        let reader = Task { () -> Void in
-            do {
-                continuation.yield(.peer(try await channel.receive()))
-                guard await watch.wait() else { return }
-                let frame = try await channel.receive()
-                continuation.yield(.failure(Failure.unexpectedStep))
-                tail.fire(.success(frame))
-            } catch {
-                continuation.yield(.failure(error))
-                tail.fire(.failure(error))
-            }
-        }
-        continuation.onTermination = { _ in
-            local.cancel()
-            reader.cancel()
-        }
-        func abandon() async {
-            local.cancel()
-            reader.cancel()
-            channel.close()
-            watch.stop()
-            continuation.finish()
-            _ = await local.result
-            _ = await reader.result
-        }
+        let local = Task { try await callback.value(code) }
         var step = Step.awaitingFirst
+        var macAccept: Data?
+        var phoneAccept: Data?
+        func finalMessage() throws -> Data {
+            guard let macAccept, let phoneAccept else { throw Failure.unexpectedStep }
+            return try finalFrame(role: channel.role, signer: signer, macAccept: macAccept, phoneAccept: phoneAccept)
+        }
         do {
-            try await withTaskCancellationHandler {
-                for await event in stream {
-                    switch event {
-                    case .failure(let error):
-                        throw error
-                    case .local(let entered):
-                        guard step != .awaitingPeer else { throw Failure.unexpectedStep }
-                        guard let entered else {
-                            try await channel.send(state.reject())
-                            throw Failure.refused
-                        }
-                        try await channel.send(state.confirm(entered))
-                        if step == .awaitingLocal { return }
+            while true {
+                let read = inbox.read()
+                let event: Event
+                switch step {
+                case .awaitingFirst, .awaitingLocal:
+                    event = try await race(local, read)
+                case .awaitingPeer:
+                    event = .message(try await within(PairingTransport.messageTimeout) { try await read.value })
+                case .awaitingFinal:
+                    event = .message(try await within(finalConfirmTimeout) { try await read.value })
+                }
+                if case .message = event { inbox.consumed() }
+                switch event {
+                case .local(let entered):
+                    guard step == .awaitingFirst || step == .awaitingLocal else {
+                        throw Failure.unexpectedStep
+                    }
+                    guard let entered else {
+                        try await channel.send(state.reject())
+                        throw Failure.refused
+                    }
+                    let accept = try state.confirm(entered)
+                    if channel.role == .mac { macAccept = accept } else { phoneAccept = accept }
+                    try await channel.send(accept)
+                    if step == .awaitingLocal {
+                        try await channel.send(try finalMessage())
+                        step = .awaitingFinal
+                    } else {
                         step = .awaitingPeer
-                    case .peer(let message):
-                        guard step != .awaitingLocal else { throw Failure.unexpectedStep }
+                    }
+                case .message(let message):
+                    switch step {
+                    case .awaitingFirst, .awaitingPeer:
                         _ = try state.receive(message)
                         if state.status().state == .rejected { throw Failure.refused }
-                        if step == .awaitingPeer { return }
-                        step = .awaitingLocal
-                        watch.open()
+                        if channel.role == .mac { phoneAccept = message } else { macAccept = message }
+                        if step == .awaitingPeer {
+                            try await channel.send(try finalMessage())
+                            step = .awaitingFinal
+                        } else {
+                            step = .awaitingLocal
+                        }
+                    case .awaitingLocal:
+                        // 对端已接受、本端还在等确认：只接受合法的拒绝。
+                        do { _ = try state.receive(message) } catch { throw Failure.unexpectedStep }
+                        guard state.status().state == .rejected else { throw Failure.unexpectedStep }
+                        throw Failure.refused
+                    case .awaitingFinal:
+                        let peerRole: PairingTransport.Role = channel.role == .mac ? .phone : .mac
+                        let peerAccept = channel.role == .mac ? phoneAccept : macAccept
+                        if let peerAccept, let macAccept, let phoneAccept,
+                           verifyFinal(message, peerRole: peerRole, peerAccept: peerAccept,
+                                       macAccept: macAccept, phoneAccept: phoneAccept) {
+                            local.cancel()
+                            _ = await local.result
+                            return (macAccept, phoneAccept)
+                        }
+                        do { _ = try state.receive(message) } catch { throw Failure.invalidConfirmation }
+                        guard state.status().state == .rejected else { throw Failure.invalidConfirmation }
+                        throw Failure.refused
                     }
                 }
-                // 事件流只有在任务被取消时才会空着结束。
-                try Task.checkCancellation()
-                throw Failure.unexpectedStep
-            } onCancel: {
-                local.cancel()
-                reader.cancel()
-                channel.close()
-                watch.stop()
             }
         } catch {
-            await abandon()
+            local.cancel()
+            _ = await local.result
             throw error
         }
-        guard enrollment else {
-            await abandon()
-            return nil
+    }
+
+    /// 本端确认与对端下一条消息谁先到取谁。读取任务不被取消：本端先到时它继续等，下一个状态来消费。
+    private static func race(_ local: Task<String?, Error>, _ read: Task<Data, Error>) async throws -> Event {
+        let first = First<Event>()
+        let a = Task { () -> Void in
+            do { first.fire(.success(.local(try await local.value))) }
+            catch { first.fire(.failure(error)) }
         }
-        // 登记交接：通道保持打开。本端已确认时读取者停在开关上，直接结束；
-        // 对端先接受时读取者正停在一次读取上，它的结果就是随后可能到达的交接帧。
-        local.cancel()
-        continuation.finish()
-        if step == .awaitingPeer {
-            watch.stop()
-            _ = await reader.result
-            _ = await local.result
-            return nil
+        let b = Task { () -> Void in
+            do { first.fire(.success(.message(try await read.value))) }
+            catch { first.fire(.failure(error)) }
         }
-        _ = await local.result
-        return Trailing(task: reader, tail: tail)
+        defer {
+            a.cancel()
+            b.cancel()
+        }
+        return try await first.wait()
+    }
+
+    // MARK: 最终确认
+
+    /// 确认帧的签名输入：vcypc-final/1|<发送者角色>|<Mac accept 的 SHA256><phone accept 的 SHA256>。
+    /// 两个摘要都是 32 字节原始二进制，覆盖两条 accept 的完整帧，不含传输头。
+    static func finalInput(role: PairingTransport.Role, macAccept: Data, phoneAccept: Data) -> Data {
+        var input = Data((finalDomain + "|").utf8)
+        input.append(Data((role == .mac ? "mac" : "phone").utf8))
+        input.append(Data("|".utf8))
+        input.append(Data(SHA256.hash(data: macAccept)))
+        input.append(Data(SHA256.hash(data: phoneAccept)))
+        return input
+    }
+
+    /// 确认帧：VCFC1| 后接原始 DER 签名，用当前设备密钥签。
+    static func finalFrame(role: PairingTransport.Role, signer: PairingHandshake.Signer,
+                           macAccept: Data, phoneAccept: Data) throws -> Data {
+        Data(finalPrefix.utf8) + (try signer(finalInput(role: role, macAccept: macAccept, phoneAccept: phoneAccept)))
+    }
+
+    /// 用对端 accept 里已验证的公钥验对端的确认帧。
+    static func verifyFinal(_ frame: Data, peerRole: PairingTransport.Role, peerAccept: Data,
+                            macAccept: Data, phoneAccept: Data) -> Bool {
+        let prefix = Data(finalPrefix.utf8)
+        guard frame.count > prefix.count, frame.prefix(prefix.count) == prefix else { return false }
+        let signature = Data(frame.dropFirst(prefix.count))
+        guard (PairingWire.minSignatureBytes...PairingWire.maxSignatureBytes).contains(signature.count),
+              let message = try? PairingWire.decode(peerAccept), message.step == .accept
+        else { return false }
+        return message.key.verify(signature, for: finalInput(role: peerRole, macAccept: macAccept,
+                                                             phoneAccept: phoneAccept))
     }
 
     /// 回调本身不是 Sendable；它只在 local 任务里被调用一次。
@@ -396,7 +402,7 @@ enum PairingSession {
 
     // MARK: 交接一帧
 
-    private static func handOff(_ channel: PairingTransport, trailing: Trailing?, peer: TrustedPeer,
+    private static func handOff(_ channel: PairingTransport, inbox: Inbox, peer: TrustedPeer,
                                 nowMs: @escaping @Sendable () -> Int64,
                                 provider: (@Sendable (TrustedPeer) async throws -> Ticket)?,
                                 timeout: TimeInterval) async -> Handoff {
@@ -416,18 +422,22 @@ enum PairingSession {
             }
             do { try await channel.send(frame) }
             catch { return .unavailable(Task.isCancelled ? .cancelled : .sendFailed) }
+            // 手机确认收到这一帧才算送达；最多等 ackTimeout。
+            let expected = ackFrame(for: frame)
+            do {
+                guard try await within(ackTimeout, { try await inbox.read().value }) == expected else {
+                    return .unavailable(.invalidFrame)
+                }
+            } catch is TimedOut {
+                return .unavailable(.timedOut)
+            } catch {
+                return .unavailable(Task.isCancelled ? .cancelled : .receiveFailed)
+            }
             return .delivered(ticket)
         }
         let frame: Data
         do {
-            // 对端先接受时，确认阶段留下的那次读取就是这一帧的读者，不再另起一次读取。
-            if let trailing {
-                frame = try await within(timeout) { try await trailing.next() }
-            } else {
-                frame = try await channel.receive(timeout: timeout)
-            }
-        } catch PairingTransportError.timedOut {
-            return .unavailable(.timedOut)
+            frame = try await within(timeout) { try await inbox.read().value }
         } catch is TimedOut {
             return .unavailable(.timedOut)
         } catch {
@@ -437,7 +447,14 @@ enum PairingSession {
         guard now >= 0, let ticket = decode(frame), isLive(ticket, now: now) else {
             return .unavailable(.invalidFrame)
         }
+        do { try await channel.send(ackFrame(for: frame)) }
+        catch { return .unavailable(Task.isCancelled ? .cancelled : .sendFailed) }
         return .delivered(ticket)
+    }
+
+    /// 手机对收到挑战的确认：VCACK1| 后接这一帧的 SHA256，32 字节原始二进制。
+    static func ackFrame(for frame: Data) -> Data {
+        Data(ackPrefix.utf8) + Data(SHA256.hash(data: frame))
     }
 
     /// 期限必须在 now 之后，且最远不超过 now + 15000 毫秒。

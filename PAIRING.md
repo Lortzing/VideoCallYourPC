@@ -34,7 +34,17 @@ Swift 通过 TrustedPeerStore.register，Android 通过 PairingRegistration.regi
 
 test/pair-session.sh 在 IPv4 和 IPv6 回环随机端口启动 Swift Mac 角色，通过 PairingSession 驱动 Swift 手机角色和 Android JVM 手机角色。Swift 双端覆盖首次保存、双方撤销、按原公钥显式重配。Swift 与 JVM 覆盖成功、手机拒绝、Mac 输入错码，关闭后重新读取双方设备数量。测试通过独立的内存通道核对两边显示的码，密钥均为临时软件密钥。
 
-Swift 宿主先 listen 或 connect，再调用 PairingSession.run。Android 在工作线程调用 PairingSession.run 建立连接，取消时关闭通道并结束等待确认。两端仅读取已创建的身份，重配须指定原设备公钥。宿主须在过期、取消和退后台时关闭等待确认的界面。测试回调模拟本地决定，实际 App 尚未提供配对入口。此阶段不建立后续通话，不验证公网可达。
+Swift 宿主先 listen 或 connect，再调用 PairingSession.run。Android 在工作线程调用 PairingSession.run 建立连接，取消时关闭通道并结束等待确认。两端仅读取已创建的身份，重配须指定原设备公钥。宿主须在过期、取消和退后台时关闭等待确认的界面。测试回调模拟本地决定，实际 App 使用配对控制器等待用户操作。此阶段不建立后续通话，不验证公网可达。
+
+### 入库前的最终确认
+
+普通配对与带登记的配对都在两条 accept 验签完成后执行此步骤。双方各发送一帧 ASCII 前缀 `VCFC1|` 加原始 DER 签名。用当前设备身份签名，验签公钥必须来自已核验的对端 accept。签名输入按以下顺序拼接，不带长度或换行。
+
+1. ASCII `vcypc-final/1|mac|` 或 `vcypc-final/1|phone|`，取发送方角色。
+2. Mac 完整 accept 明文字节的 SHA-256 原始 32 字节摘要，包括签名，不含传输头。
+3. 手机完整 accept 同样计算的摘要。
+
+对端确认通过才可消费握手并登记。此时先收到合法 reject 仍须交给状态机处理，拒绝、超时、断开或错误签名都不能登记。两端仍各自写盘，最终确认不能保证对方写盘成功。旧版 VCP2 缺少此步骤，新端拒绝降级，配对前需同时升级。VC1 临时通话不使用此流程。
 
 ## N03 已配对设备在线登记和呼叫
 
@@ -80,4 +90,8 @@ test/paired-routes.sh 逐项检查两端对 test/route-endpoints.txt 的判定�
 
 双方明确选择 runWithEnrollment 时，Mac 在本地登记对端之后向服务申请挑战，通过原配对通道发送一帧 ASCII 文本。格式为 `VCER1|<64 位小写十六进制挑战>|<毫秒截止时间>`，截止时间为正十进制整数，无前导零。手机重新检查剩余期限大于零且不超过 15 秒。原有 run 仍在配对完成后结束。Mac 获取挑战默认最多等待 10 秒，Android 收帧最多等待 12 秒。交接失败时保留已经确认的配对，路由不可用。
 
-交接完成仅代表已发送或收到挑战。宿主还必须分别提交同意、取得路由并保存，不能把 ticket 或 routeAvailable 当成已登记、在线或自动接听授权。test/pair-session.sh 包含双方单独的交接检查，test/rendezvous-client.sh 从邀请开始验证跨端登记与拨号，另覆盖延迟 5.5 秒再申请挑战。
+手机验证挑战后回复 ASCII 前缀 `VCACK1|` 加整帧 VCER1 明文的 SHA-256 原始 32 字节摘要。Mac 最多等 3 秒，仅收到匹配回执才报告交接成功。回执缺失时双方对交接的判断可能不同。
+
+RouteEnrollment 由 Mac 在发挑战前先签署同意，手机收到挑战后再同意。双方分别有限次查询，重新核对身份、写盘并回读成功才能返回路由。不能把 ticket 或 routeAvailable 当成已登记、在线或自动接听授权。test/pair-session.sh 包含双方单独的交接检查，test/rendezvous-client.sh 从邀请开始验证跨端登记与拨号，另覆盖延迟 5.5 秒再申请挑战。
+
+回归观察：Apple 交接加压时曾出现 delivered、final、mirrored 阶段偶发失败，诊断复跑未再现。JVM 回环偶发首次连接超时或首次 HTTP 请求失败，Android 交接单测仅对明确的 connect timeout 最多重试两次。保留这些稳定性问题继续跟踪，不据单次通过推断跨网成功率。

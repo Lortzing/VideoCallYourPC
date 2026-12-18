@@ -12,7 +12,7 @@ import CryptoKit
                 exit(1)
             }
             print("Swift/Swift VCP2 \(address) pair and repair passed")
-            for mode in ["confirm","reject","wrong","mac-declines","phone-declines"] {
+            for mode in ["confirm","reject","wrong","mac-declines","phone-declines","late-reject"] {
                 do { try await run(address,mode) }
                 catch {
                     print("Swift/JVM VCP2 \(address) \(mode) failed: \(type(of:error))")
@@ -113,6 +113,9 @@ import CryptoKit
             if !success { throw Failure.mismatch }
         } catch {
             if success || !matched || error is Failure { throw error }
+            if mode == "late-reject" {
+                guard case PairingSession.Failure.refused = error else { throw Failure.mismatch }
+            }
         }
         // Foundation 把进程退出的唤醒投递在启动线程的运行循环上，而异步任务恢复时可能已换到
         // 另一条协作线程，waitUntilExit() 会一直等在错误的运行循环上。改为轮询它自己维护的运行标志。
@@ -121,7 +124,7 @@ import CryptoKit
             if ContinuousClock.now >= exitDeadline { throw Failure.mismatch }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
-        if mode.hasSuffix("-declines") {
+        if mode.hasSuffix("-declines") || mode == "late-reject" {
             guard let promptStart, promptStart.duration(to:.now) < .seconds(2) else { throw Failure.mismatch }
         }
         let reopened = try TrustedPeerStore(storage:PrivateFileTrustedPeerStorage(directory:directory))

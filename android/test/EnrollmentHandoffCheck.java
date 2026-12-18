@@ -53,19 +53,37 @@ public final class EnrollmentHandoffCheck {
     }
 
     public static void main(String[] args) throws Exception {
-        parseTicket();
-        bothOrders();
-        noFrame();
-        invalidFrames();
-        deadlines();
-        timeout();
-        confirmationPhase();
-        repair();
-        oldRunUnchanged();
-        registrationFailure();
-        secrecy();
+        run("parseTicket", EnrollmentHandoffCheck::parseTicket);
+        run("bothOrders", EnrollmentHandoffCheck::bothOrders);
+        run("noFrame", EnrollmentHandoffCheck::noFrame);
+        run("invalidFrames", EnrollmentHandoffCheck::invalidFrames);
+        run("deadlines", EnrollmentHandoffCheck::deadlines);
+        run("timeout", EnrollmentHandoffCheck::timeout);
+        run("confirmationPhase", EnrollmentHandoffCheck::confirmationPhase);
+        run("finalConfirmation", EnrollmentHandoffCheck::finalConfirmation);
+        run("repair", EnrollmentHandoffCheck::repair);
+        run("oldRunUnchanged", EnrollmentHandoffCheck::oldRunUnchanged);
+        run("registrationFailure", EnrollmentHandoffCheck::registrationFailure);
+        run("secrecy", EnrollmentHandoffCheck::secrecy);
         System.out.println("Enrollment handoff checks: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
+    }
+
+    /**
+     * 跑一组用例。配对通道在回环上 connect 偶发超时（机器繁忙时，与被测逻辑无关）时整组重来，
+     * 最多两次；其他失败原样抛出。计数只累加，不因重来而清零。
+     */
+    private static void run(String name, Body body) throws Exception {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                body.run();
+                return;
+            } catch (java.net.SocketTimeoutException timeout) {
+                if (attempt >= 2 || !String.valueOf(timeout.getMessage()).endsWith("connect timeout")) {
+                    throw timeout;
+                }
+            }
+        }
     }
 
     // MARK: - 断言与工具
@@ -245,6 +263,28 @@ public final class EnrollmentHandoffCheck {
         ACCEPT_THEN_CLOSE
     }
 
+    /** 两条 accept 都验签之后，mac 一侧怎么做。 */
+    private enum FinalScript {
+        /** 发合法的最终确认帧，并核对手机发来的确认帧。 */
+        FINAL,
+        /** 先发一条合法拒绝，不发确认帧。 */
+        REJECT,
+        /** 确认帧用另一把钥匙签名。 */
+        OTHER_KEY,
+        /** 确认帧签在错误的输入上：两个摘要的顺序颠倒。 */
+        WRONG_INPUT,
+        /** 确认帧的前缀不对。 */
+        WRONG_PREFIX,
+        /** 确认帧里不是签名。 */
+        GARBAGE,
+        /** 不发确认，直接关闭：没有确认帧的旧端。 */
+        CLOSE,
+        /** 不发确认，也不关闭。 */
+        HOLD,
+        /** 发合法确认，随后再发一条合法拒绝。 */
+        FINAL_THEN_REJECT
+    }
+
     private enum Frame {
         /** 双方确认后发一帧合法交接帧。 */
         VALID,
@@ -261,20 +301,24 @@ public final class EnrollmentHandoffCheck {
     }
 
     /**
-     * mac 一侧：真实的 VCP2 加密分帧和 PairingWire 消息，按脚本决定何时接受、拒绝、断开和发什么帧。
-     * 交接帧的期限按共享的注入时钟计算：clock + offset；jump 非零时先把时钟拨到期限之后或恰好等于期限。
+     * mac 一侧：真实的 VCP2 加密分帧和 PairingWire 消息，按脚本决定何时接受、拒绝、断开，
+     * 两条 accept 之后怎么发最终确认，以及发什么交接帧、是否等手机的交接确认。
+     * 交接帧的期限按共享的注入时钟计算：clock + offset；jump 非零时先把时钟拨到期限之后。
+     * 最终确认帧和交接确认帧在这里按规格独立构造，不调用被测代码。
      */
     private static final class MacPeer implements Closeable {
         final ServerSocket server;
-        final KeyPair pair = softwareKey();
-        final byte[] key = x963((ECPublicKey) pair.getPublic());
+        final KeyPair pair;
+        final KeyPair otherPair = softwareKey();
+        final byte[] key;
         final String pairing = "enrollment-handoff";
         final byte[] nonce = random(32);
-        final byte[] commitment = PairingWire.commitment(PROTOCOL, pairing, MAC, key, nonce);
+        final byte[] commitment;
         final byte[] transportKey = random(32);
         final String invitation = "VCP2|127.0.0.1|" + Base64.getEncoder().encodeToString(transportKey);
         final TestClock clock;
         final Confirm confirm;
+        final FinalScript finalScript;
         final Frame frame;
         final byte[] customFrame;
         final long offsetMs;
@@ -286,19 +330,28 @@ public final class EnrollmentHandoffCheck {
         volatile boolean macAccepted;
         volatile boolean phoneAccepted;
         volatile boolean phoneRejected;
+        volatile boolean macFinalSent;
+        volatile boolean phoneFinalSeen;
         volatile boolean frameSent;
+        volatile boolean ackReceived;
+        volatile boolean ackMatches;
         volatile long deadline;
 
-        MacPeer(TestClock clock, Confirm confirm, Frame frame, byte[] customFrame, long offsetMs, long jumpMs,
-                long delayMs) throws Exception {
+        MacPeer(TestClock clock, Confirm confirm, FinalScript finalScript, Frame frame, byte[] customFrame,
+                long offsetMs, long jumpMs, long delayMs) throws Exception {
             this.clock = clock;
             this.confirm = confirm;
+            this.finalScript = finalScript;
             this.frame = frame;
             this.customFrame = customFrame;
             this.offsetMs = offsetMs;
             this.jumpMs = jumpMs;
             this.delayMs = delayMs;
-            server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+            pair = softwareKey();
+            key = x963((ECPublicKey) pair.getPublic());
+            commitment = PairingWire.commitment(PairingWire.PROTOCOL, pairing, MAC, key, nonce);
+            // 回环监听队列留足：机器繁忙时，过小的队列会让手机的 connect 偶发超时。
+            server = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
             thread = new Thread(this::run, "vcypc-handoff-mac");
             thread.setDaemon(true);
             thread.start();
@@ -332,6 +385,73 @@ public final class EnrollmentHandoffCheck {
             }
         }
 
+        private byte[] message(PairingWire.Step step, byte[] nonce, byte[] previous) throws Exception {
+            PairingWire.Message unsigned = new PairingWire.Message(PairingWire.PROTOCOL, pairing, MAC, step, key,
+                commitment, nonce, previous, null);
+            return PairingWire.encode(unsigned.withSignature(sign(pair, PairingWire.signingInput(unsigned))));
+        }
+
+        /** 最终确认的签名输入：ASCII "vcypc-final/1|" + 角色 + "|" + SHA256(mac accept) + SHA256(phone accept)。 */
+        private static byte[] finalInput(String role, byte[] macAccept, byte[] phoneAccept) {
+            byte[] label = utf8("vcypc-final/1|" + role + "|");
+            byte[] out = new byte[label.length + 64];
+            System.arraycopy(label, 0, out, 0, label.length);
+            System.arraycopy(DeviceKeyPublic.sha256(macAccept), 0, out, label.length, 32);
+            System.arraycopy(DeviceKeyPublic.sha256(phoneAccept), 0, out, label.length + 32, 32);
+            return out;
+        }
+
+        private static byte[] sign(KeyPair signer, byte[] data) throws Exception {
+            Signature signature = Signature.getInstance("SHA256withECDSA");
+            signature.initSign(signer.getPrivate());
+            signature.update(data);
+            return signature.sign();
+        }
+
+        private static byte[] withPrefix(String prefix, byte[] tail) {
+            byte[] out = new byte[prefix.length() + tail.length];
+            System.arraycopy(utf8(prefix), 0, out, 0, prefix.length());
+            System.arraycopy(tail, 0, out, prefix.length(), tail.length);
+            return out;
+        }
+
+        private static boolean isFinal(byte[] frame, String role, byte[] key, byte[] macAccept,
+                                       byte[] phoneAccept) {
+            byte[] prefix = utf8("VCFC1|");
+            if (frame == null || frame.length <= prefix.length + 8 || frame.length > prefix.length + 72) {
+                return false;
+            }
+            for (int index = 0; index < prefix.length; index++) {
+                if (frame[index] != prefix[index]) return false;
+            }
+            return PairingWire.verify(key, Arrays.copyOfRange(frame, prefix.length, frame.length),
+                finalInput(role, macAccept, phoneAccept));
+        }
+
+        /** 期望的交接确认：ASCII "VCACK1|" + 交接帧整帧的 SHA-256。 */
+        private static byte[] expectedAck(byte[] ticketFrame) {
+            return withPrefix("VCACK1|", DeviceKeyPublic.sha256(ticketFrame));
+        }
+
+        /** 收下手机已经发出的最终确认帧再关闭：不让关闭把对端还没读的数据重置掉。 */
+        private static void drainOne(MacFraming channel) {
+            // 阶段名只用于上面的失败归类。
+            try {
+                channel.read(1, 1024);
+            } catch (Exception closed) {
+                // 手机已关闭通道。
+            }
+        }
+
+        private PairingWire.Message expect(byte[] raw, PairingWire.Step step, byte[] head) throws Exception {
+            PairingWire.Message parts = PairingWire.decode(raw);
+            if (!PairingWire.verify(parts) || parts.role() != PHONE || parts.step() != step
+                || !PairingWire.sameBytes(parts.previous(), head)) {
+                throw new IOException("mac message");
+            }
+            return parts;
+        }
+
         private void run() {
             String stage = "connect";
             try (Socket socket = server.accept()) {
@@ -348,124 +468,165 @@ public final class EnrollmentHandoffCheck {
                 channel.useKey(Direct.Framing.hkdf(bootstrap, transcript, SESSION_INFO));
                 Arrays.fill(bootstrap, (byte) 0);
 
-                stage = "invite";
+                stage = "handshake";
+                List<byte[]> held = new ArrayList<>();
                 byte[] head = new byte[32];
-                // mac 持有过的链头：拒绝签在其中任何一个上都算数。
-                List<byte[]> held = new ArrayList<byte[]>();
-                byte[] invite = message(pair, pairing, MAC, INVITE, key, commitment, null, head);
+                byte[] invite = message(PairingWire.Step.INVITE, null, head);
                 head = PairingWire.transcript(head, PairingWire.signingInput(PairingWire.decode(invite)));
                 held.add(head);
                 channel.send(invite);
-
-                stage = "offer";
-                PairingWire.Message offer = expect(channel.read(1, 1024), PHONE, OFFER, head);
+                PairingWire.Message offer = expect(channel.read(1, 1024), PairingWire.Step.OFFER, head);
                 byte[] phoneKey = offer.key();
                 byte[] phoneCommitment = offer.commitment();
                 head = PairingWire.transcript(head, PairingWire.signingInput(offer));
                 held.add(head);
-
-                stage = "answer";
-                byte[] answer = message(pair, pairing, MAC, ANSWER, key, commitment, nonce, head);
+                byte[] answer = message(PairingWire.Step.ANSWER, nonce, head);
                 head = PairingWire.transcript(head, PairingWire.signingInput(PairingWire.decode(answer)));
                 held.add(head);
                 channel.send(answer);
-
-                stage = "reveal";
-                PairingWire.Message reveal = expect(channel.read(1, 1024), PHONE, REVEAL, head);
+                PairingWire.Message reveal = expect(channel.read(1, 1024), PairingWire.Step.REVEAL, head);
                 byte[] phoneNonce = reveal.nonce();
                 if (!PairingWire.sameBytes(
-                    PairingWire.commitment(PROTOCOL, pairing, PHONE, phoneKey, phoneNonce), phoneCommitment)) {
+                    PairingWire.commitment(PairingWire.PROTOCOL, pairing, PHONE, phoneKey, phoneNonce),
+                    phoneCommitment)) {
                     throw new IOException("mac commitment");
                 }
                 head = PairingWire.transcript(head, PairingWire.signingInput(reveal));
                 held.add(head);
-                code = PairingWire.checkCode(PROTOCOL, pairing, key, phoneKey, commitment, phoneCommitment, nonce,
-                    phoneNonce, head);
+                code = PairingWire.checkCode(PairingWire.PROTOCOL, pairing, key, phoneKey, commitment,
+                    phoneCommitment, nonce, phoneNonce, head);
 
                 stage = "confirm";
                 if (confirm == Confirm.REJECT) {
-                    channel.send(message(pair, pairing, MAC, REJECT, key, commitment, null, head));
+                    channel.send(message(PairingWire.Step.REJECT, null, head));
                     return;
                 }
                 if (confirm == Confirm.CLOSE) return;
-                if (confirm == Confirm.ACCEPT_FIRST || confirm == Confirm.ACCEPT_THEN_CLOSE) {
-                    channel.send(message(pair, pairing, MAC, ACCEPT, key, commitment, null, head));
-                    macAccepted = true;
-                    if (confirm == Confirm.ACCEPT_THEN_CLOSE) return;
-                }
+                byte[] macAccept = message(PairingWire.Step.ACCEPT, null, head);
+                channel.send(macAccept);
+                macAccepted = true;
+                if (confirm == Confirm.ACCEPT_THEN_CLOSE) return;
 
                 stage = "decision";
-                PairingWire.Message decision = PairingWire.decode(channel.read(1, 1024));
-                if (!PairingWire.verify(decision) || decision.role() != PHONE) {
-                    throw new IOException("mac decision");
-                }
-                if (decision.step() == REJECT) {
+                byte[] phoneAccept = channel.read(1, 1024);
+                PairingWire.Message decision = PairingWire.decode(phoneAccept);
+                if (!PairingWire.verify(decision) || decision.role() != PHONE) throw new IOException("mac decision");
+                if (decision.step() == PairingWire.Step.REJECT) {
                     boolean known = false;
                     for (byte[] value : held) known |= PairingWire.sameBytes(value, decision.previous());
                     if (!known) throw new IOException("mac decision");
                     phoneRejected = true;
                     return;
                 }
-                if (decision.step() != ACCEPT || !PairingWire.sameBytes(decision.previous(), head)) {
+                if (decision.step() != PairingWire.Step.ACCEPT
+                    || !PairingWire.sameBytes(decision.previous(), head)) {
                     throw new IOException("mac decision");
                 }
                 phoneAccepted = true;
-                if (confirm == Confirm.ACCEPT_AFTER) {
-                    channel.send(message(pair, pairing, MAC, ACCEPT, key, commitment, null, head));
-                    macAccepted = true;
+
+                stage = "final";
+                byte[] input = finalInput("mac", macAccept, phoneAccept);
+                switch (finalScript) {
+                    case REJECT:
+                        channel.send(message(PairingWire.Step.REJECT, null, head));
+                        drainOne(channel);
+                        return;
+                    case OTHER_KEY:
+                        channel.send(withPrefix("VCFC1|", sign(otherPair, input)));
+                        drainOne(channel);
+                        return;
+                    case WRONG_INPUT:
+                        channel.send(withPrefix("VCFC1|", sign(pair, finalInput("mac", phoneAccept, macAccept))));
+                        drainOne(channel);
+                        return;
+                    case WRONG_PREFIX:
+                        channel.send(withPrefix("VCFC2|", sign(pair, input)));
+                        drainOne(channel);
+                        return;
+                    case GARBAGE:
+                        channel.send(utf8("VCFC1|not-a-signature"));
+                        drainOne(channel);
+                        return;
+                    case CLOSE:
+                        return;
+                    case HOLD:
+                        Thread.sleep(PairingSession.FINAL_TIMEOUT_MS + 30000);
+                        return;
+                    case FINAL_THEN_REJECT:
+                        channel.send(withPrefix("VCFC1|", sign(pair, input)));
+                        macFinalSent = true;
+                        channel.send(message(PairingWire.Step.REJECT, null, head));
+                        stage = "phone-final";
+                        phoneFinalSeen = isFinal(channel.read(1, 1024), "phone", phoneKey, macAccept, phoneAccept);
+                        return;
+                    case FINAL:
+                        break;
+                    default:
+                        throw new IOException("mac script");
                 }
+                channel.send(withPrefix("VCFC1|", sign(pair, input)));
+                macFinalSent = true;
+
+                stage = "phone-final";
+                byte[] phoneFinal = channel.read(1, 1024);
+                if (!isFinal(phoneFinal, "phone", phoneKey, macAccept, phoneAccept)) {
+                    throw new IOException("mac: phone final");
+                }
+                phoneFinalSeen = true;
 
                 stage = "frame";
                 if (delayMs > 0) Thread.sleep(delayMs);
+                byte[] sent = null;
                 switch (frame) {
                     case NONE:
                         return;
                     case HOLD:
-                        // 手机最多等 12 秒；这里保持得更久，确保是手机先放弃。
                         Thread.sleep(PairingSession.HANDOFF_TIMEOUT_MS + 30000);
                         return;
                     case VALID:
-                        send(channel, validFrame());
-                        return;
+                        sent = validFrame();
+                        channel.send(sent);
+                        break;
                     case CUSTOM:
-                        send(channel, customFrame);
-                        return;
+                        sent = customFrame;
+                        channel.send(sent);
+                        break;
                     case REJECT_THEN_VALID:
-                        send(channel, message(pair, pairing, MAC, REJECT, key, commitment, null, head));
-                        send(channel, validFrame());
+                        channel.send(message(PairingWire.Step.REJECT, null, head));
+                        try {
+                            channel.send(validFrame());
+                        } catch (IOException closed) {
+                            // 手机已关闭通道。
+                        }
                         return;
                     case TWICE:
-                        send(channel, validFrame());
+                        sent = validFrame();
+                        channel.send(sent);
                         try {
                             channel.send(frame(OTHER_SESSION, Long.toString(deadline)));
                         } catch (Exception closed) {
                             // 手机只读一帧后关闭，第二帧发不出去是预期的。
                         }
-                        return;
+                        break;
                     default:
                         throw new IOException("mac script");
                 }
+                frameSent = true;
+                stage = "ack";
+                try {
+                    byte[] ack = channel.read(1, 1024);
+                    ackReceived = true;
+                    ackMatches = Arrays.equals(ack, expectedAck(sent));
+                } catch (IOException closed) {
+                    // 手机没有确认就关闭了。
+                }
             } catch (Exception error) {
-                // 手机先结束（拒绝、断开、超时）后，mac 在等决定或发帧时的读写失败是预期的。
-                boolean expected = stage.equals("decision") || stage.equals("frame")
-                    || (stage.equals("confirm") && error instanceof IOException && !macAccepted);
+                // 手机先结束（拒绝、断开、超时）后，mac 在等决定、发确认或发帧时的读写失败是预期的。
+                boolean expected = stage.equals("decision") || stage.equals("final") || stage.equals("frame")
+                    || stage.equals("ack") || stage.equals("drain") || (stage.equals("confirm")
+                    && error instanceof IOException && !macAccepted);
                 if (!expected) failure = stage + ": " + error.getClass().getSimpleName();
             }
-        }
-
-        private void send(MacFraming channel, byte[] bytes) throws Exception {
-            channel.send(bytes);
-            frameSent = true;
-        }
-
-        private PairingWire.Message expect(byte[] raw, PairingWire.Role role, PairingWire.Step step, byte[] head)
-                throws IOException, PairingWire.PairingWireException {
-            PairingWire.Message parts = PairingWire.decode(raw);
-            if (!PairingWire.verify(parts) || parts.role() != role || parts.step() != step
-                || !PairingWire.sameBytes(parts.previous(), head)) {
-                throw new IOException("mac message");
-            }
-            return parts;
         }
     }
 
@@ -479,15 +640,19 @@ public final class EnrollmentHandoffCheck {
         final MacPeer mac;
 
         Phone(Confirm confirm, Frame frame) throws Exception {
-            this(confirm, frame, null, 15000L, 0L, 0L);
+            this(confirm, FinalScript.FINAL, frame, null, 15000L, 0L, 0L);
         }
 
-        Phone(Confirm confirm, Frame frame, byte[] customFrame, long offsetMs, long jumpMs, long delayMs)
-                throws Exception {
+        Phone(Confirm confirm, FinalScript finalScript, Frame frame) throws Exception {
+            this(confirm, finalScript, frame, null, 15000L, 0L, 0L);
+        }
+
+        Phone(Confirm confirm, FinalScript finalScript, Frame frame, byte[] customFrame, long offsetMs,
+              long jumpMs, long delayMs) throws Exception {
             key = new DeviceKey("synthetic", new DeviceKeyService(new DeviceKeyCheck.InMemoryBackend()));
             key.create();
             peers = new TrustedPeers(directory);
-            mac = new MacPeer(clock, confirm, frame, customFrame, offsetMs, jumpMs, delayMs);
+            mac = new MacPeer(clock, confirm, finalScript, frame, customFrame, offsetMs, jumpMs, delayMs);
         }
 
         PairingSession.Handoff enroll(PairingSession.Confirmation confirmation) throws Exception {
@@ -515,21 +680,27 @@ public final class EnrollmentHandoffCheck {
     /** 核对成功路径的结果：已入库、路由可用、帧与 mac 发的一致。 */
     private static void expectDelivered(Phone phone, PairingSession.Handoff handoff, String label)
             throws Exception {
+        // 手机回完确认就返回；等 mac 一侧把确认读到手再核对。
+        if (phone.mac.frame != Frame.HOLD) phone.mac.settle();
         check(handoff.routeAvailable() && handoff.ticket() != null, label + ": route available");
         check(handoff.ticket() != null && SESSION.equals(handoff.ticket().session())
             && handoff.ticket().expiresAtMs() == phone.mac.deadline, label + ": ticket is the one handed over");
         check(handoff.peer() != null && phone.registered() == 1, label + ": peer registered");
-        check(phone.mac.phoneAccepted && phone.mac.frameSent && phone.mac.failure == null,
-            label + ": both sides confirmed" + (phone.mac.failure == null ? "" : " (" + phone.mac.failure + ")"));
+        check(phone.mac.phoneAccepted && phone.mac.macFinalSent && phone.mac.phoneFinalSeen
+            && phone.mac.frameSent && phone.mac.ackReceived && phone.mac.ackMatches && phone.mac.failure == null,
+            label + ": both final confirmations and the ack" + (phone.mac.failure == null ? ""
+            : " (" + phone.mac.failure + ")"));
     }
 
     /** 核对交接失败的结果：已入库、路由不可用、没有异常。 */
     private static void expectUnavailable(Phone phone, PairingSession.Handoff handoff, String label)
             throws Exception {
+        if (phone.mac.frame != Frame.HOLD) phone.mac.settle();
         check(!handoff.routeAvailable() && handoff.ticket() == null, label + ": route unavailable");
         check(handoff.peer() != null && phone.registered() == 1, label + ": pairing stays registered");
-        check(phone.mac.failure == null, label + ": mac side clean" + (phone.mac.failure == null ? ""
-            : " (" + phone.mac.failure + ")"));
+        check(phone.mac.macFinalSent && phone.mac.phoneFinalSeen && !phone.mac.ackReceived
+            && phone.mac.failure == null, label + ": final confirmations exchanged, no ack" + (phone.mac.failure == null
+            ? "" : " (" + phone.mac.failure + ")"));
     }
 
     // MARK: - 帧格式
@@ -571,7 +742,7 @@ public final class EnrollmentHandoffCheck {
     // MARK: - 双方确认后交接
 
     private static void bothOrders() throws Exception {
-        // 对端先接受：监听线程读完 accept 后继续等，本机确认后帧到达时它正阻塞在读取上。
+        // 对端先接受：监听线程读完 accept 后继续等，本机确认后对端的最终确认到达。
         Phone first = new Phone(Confirm.ACCEPT_FIRST, Frame.VALID);
         try {
             String[] seen = new String[1];
@@ -587,24 +758,23 @@ public final class EnrollmentHandoffCheck {
             first.close();
         }
 
-        // 本机先确认：监听线程先读 accept，再读紧随其后的帧。
-        Phone after = new Phone(Confirm.ACCEPT_AFTER, Frame.VALID, null, 15000L, 0L, 50);
+        // 本机先确认：监听线程先读 accept，再读紧随其后的最终确认。
+        Phone after = new Phone(Confirm.ACCEPT_AFTER, FinalScript.FINAL, Frame.VALID, null, 15000L, 0L, 50);
         try {
-            PairingSession.Handoff handoff = after.enroll(code -> code);
-            expectDelivered(after, handoff, "handoff: phone confirms first");
+            expectDelivered(after, after.enroll(code -> code), "handoff: phone confirms first");
         } finally {
             after.close();
         }
 
-        // 登记完成后帧才到：等待发生在入库之后。
-        Phone delayed = new Phone(Confirm.ACCEPT_FIRST, Frame.VALID, null, 15000L, 0L, 300);
+        // 最终确认之后、登记完成后帧才到：等待发生在入库之后。
+        Phone delayed = new Phone(Confirm.ACCEPT_FIRST, FinalScript.FINAL, Frame.VALID, null, 15000L, 0L, 300);
         try {
             expectDelivered(delayed, delayed.enroll(code -> code), "handoff: frame arrives after registration");
         } finally {
             delayed.close();
         }
 
-        // 连发两帧：只取第一帧。
+        // 连发两帧：只取第一帧，只确认第一帧。
         Phone twice = new Phone(Confirm.ACCEPT_FIRST, Frame.TWICE);
         try {
             expectDelivered(twice, twice.enroll(code -> code), "handoff: only the first frame is taken");
@@ -629,7 +799,7 @@ public final class EnrollmentHandoffCheck {
     }
 
     private static void noFrame() throws Exception {
-        // 对端确认后直接关闭（没有登记服务）：配对已入库，路由不可用，不抛错。
+        // 最终确认之后对端直接关闭（没有登记服务）：配对已入库，路由不可用，不抛错，不回确认。
         Phone none = new Phone(Confirm.ACCEPT_FIRST, Frame.NONE);
         try {
             long start = System.nanoTime();
@@ -642,7 +812,7 @@ public final class EnrollmentHandoffCheck {
 
         Phone dropped = new Phone(Confirm.ACCEPT_AFTER, Frame.NONE);
         try {
-            expectUnavailable(dropped, dropped.enroll(code -> code), "no frame: channel drops before the frame");
+            expectUnavailable(dropped, dropped.enroll(code -> code), "no frame: phone confirmed first");
         } finally {
             dropped.close();
         }
@@ -658,7 +828,8 @@ public final class EnrollmentHandoffCheck {
             utf8("x"), utf8("VCER1|" + SESSION + "|1700000015000\n"),
         };
         for (int index = 0; index < frames.length; index++) {
-            Phone phone = new Phone(Confirm.ACCEPT_FIRST, Frame.CUSTOM, frames[index], 0L, 0L, 0L);
+            Phone phone = new Phone(Confirm.ACCEPT_FIRST, FinalScript.FINAL, Frame.CUSTOM, frames[index], 0L, 0L,
+                0L);
             try {
                 expectUnavailable(phone, phone.enroll(code -> code), "invalid frame " + index);
                 check(phone.mac.frameSent, "invalid frame " + index + ": the frame reached the channel");
@@ -667,7 +838,7 @@ public final class EnrollmentHandoffCheck {
             }
         }
 
-        // 迟到的拒绝不是交接帧：按不合法帧处理，配对已入库、路由不可用。
+        // 迟到的拒绝不是交接帧：按不合法帧处理，配对已入库、路由不可用、不回确认。
         Phone late = new Phone(Confirm.ACCEPT_FIRST, Frame.REJECT_THEN_VALID);
         try {
             expectUnavailable(late, late.enroll(code -> code), "invalid frame: a late reject is not a ticket");
@@ -686,15 +857,20 @@ public final class EnrollmentHandoffCheck {
             {15000L, 1L, false, "clock passed the deadline before the frame"},
         };
         for (Object[] item : cases) {
-            Phone phone = new Phone(Confirm.ACCEPT_FIRST, Frame.VALID, null, (Long) item[0], (Long) item[1], 0L);
+            Phone phone = new Phone(Confirm.ACCEPT_FIRST, FinalScript.FINAL, Frame.VALID, null, (Long) item[0],
+                (Long) item[1], 0L);
             try {
                 PairingSession.Handoff handoff = phone.enroll(code -> code);
+                phone.mac.settle();
                 boolean expected = (Boolean) item[2];
                 check(handoff.routeAvailable() == expected, "deadline: " + item[3]);
                 check(phone.registered() == 1, "deadline: " + item[3] + " stays registered");
                 if (expected) {
-                    check(handoff.ticket() != null && handoff.ticket().expiresAtMs() == phone.mac.deadline,
-                        "deadline: " + item[3] + " keeps the handed-over deadline");
+                    check(handoff.ticket() != null && handoff.ticket().expiresAtMs() == phone.mac.deadline
+                        && phone.mac.ackReceived && phone.mac.ackMatches,
+                        "deadline: " + item[3] + " keeps the deadline and acknowledges");
+                } else {
+                    check(!phone.mac.ackReceived, "deadline: " + item[3] + " is not acknowledged");
                 }
             } finally {
                 phone.close();
@@ -703,7 +879,7 @@ public final class EnrollmentHandoffCheck {
     }
 
     private static void timeout() throws Exception {
-        // 对端既不发帧也不关闭：登记成功后最多等一个上限（12 秒）就返回，路由不可用。
+        // 最终确认之后对端既不发帧也不关闭：登记成功后最多等一个上限（12 秒）就返回，路由不可用。
         // 传输层的读超时设得比它长，确保先到的是手机的等待上限。
         Phone phone = new Phone(Confirm.ACCEPT_FIRST, Frame.HOLD);
         try {
@@ -712,8 +888,8 @@ public final class EnrollmentHandoffCheck {
                 (int) PairingSession.HANDOFF_TIMEOUT_MS + 18000, null);
             long elapsed = (System.nanoTime() - start) / 1000000L;
             expectUnavailable(phone, handoff, "timeout: no frame and no close");
-            check(elapsed >= PairingSession.HANDOFF_TIMEOUT_MS - 500 && elapsed < PairingSession.HANDOFF_TIMEOUT_MS + 4000,
-                "timeout: the wait is bounded");
+            check(elapsed >= PairingSession.HANDOFF_TIMEOUT_MS - 500
+                && elapsed < PairingSession.HANDOFF_TIMEOUT_MS + 4000, "timeout: the wait is bounded");
             check(!phone.mac.frameSent, "timeout: no frame was sent");
         } finally {
             phone.close();
@@ -765,7 +941,7 @@ public final class EnrollmentHandoffCheck {
             early.close();
         }
 
-        // 本机拒绝：对端收到拒绝，不登记，不交接。对端等本机先表态，关闭时没有未读数据。
+        // 本机拒绝：对端收到拒绝，不登记，不交接。
         Phone declined = new Phone(Confirm.ACCEPT_AFTER, Frame.VALID);
         try {
             expectThrown("IOException", "confirm phase: phone declines", () -> declined.enroll(code -> null));
@@ -802,6 +978,99 @@ public final class EnrollmentHandoffCheck {
         }
     }
 
+    // MARK: - 最终确认
+
+    private static void finalConfirmation() throws Exception {
+        // 两条 accept 之后对端先发合法拒绝：交给状态机并拒绝，不入库，两秒内结束。
+        Phone refused = new Phone(Confirm.ACCEPT_FIRST, FinalScript.REJECT, Frame.VALID);
+        try {
+            long start = System.nanoTime();
+            expectThrown("PairingException", "final: reject after accept", () -> refused.enroll(code -> code));
+            refused.mac.settle();
+            check((System.nanoTime() - start) / 1000000L < 2000 && refused.registered() == 0
+                && !refused.mac.frameSent && refused.mac.failure == null,
+                "final: reject after accept registers nothing within two seconds");
+        } finally {
+            refused.close();
+        }
+
+        // 确认帧用别的钥匙签、签在错误输入上、前缀不对、根本不是签名：不入库，不读交接帧。
+        Object[][] invalid = {
+            {FinalScript.OTHER_KEY, "IOException"},
+            {FinalScript.WRONG_INPUT, "IOException"},
+            {FinalScript.WRONG_PREFIX, "PairingException"},
+            {FinalScript.GARBAGE, "IOException"},
+        };
+        for (Object[] item : invalid) {
+            FinalScript script = (FinalScript) item[0];
+            Phone phone = new Phone(Confirm.ACCEPT_FIRST, script, Frame.VALID);
+            try {
+                expectThrown((String) item[1], "final: " + script, () -> phone.enroll(code -> code));
+                phone.mac.settle();
+                check(phone.registered() == 0 && !phone.mac.frameSent && phone.mac.failure == null,
+                    "final: " + script + " registers nothing");
+            } finally {
+                phone.close();
+            }
+        }
+
+        // 旧端：两条 accept 之后直接关闭，没有确认帧。不入库，不做缺确认降级。
+        Phone legacy = new Phone(Confirm.ACCEPT_FIRST, FinalScript.CLOSE, Frame.VALID);
+        try {
+            long start = System.nanoTime();
+            expectThrown("IOException", "final: old peer closes", () -> legacy.enroll(code -> code));
+            check((System.nanoTime() - start) / 1000000L < 2000 && legacy.registered() == 0,
+                "final: a peer without confirmation registers nothing");
+        } finally {
+            legacy.close();
+        }
+
+        // 对端不发确认也不关闭：等待有上限，超时后不入库。
+        Phone silent = new Phone(Confirm.ACCEPT_FIRST, FinalScript.HOLD, Frame.VALID);
+        try {
+            long start = System.nanoTime();
+            expectThrown("IOException", "final: no confirmation", () -> silent.enroll(code -> code));
+            long elapsed = (System.nanoTime() - start) / 1000000L;
+            check(elapsed >= PairingSession.FINAL_TIMEOUT_MS - 500 && elapsed < PairingSession.FINAL_TIMEOUT_MS + 4000,
+                "final: the wait for confirmation is bounded");
+            check(silent.registered() == 0 && !silent.mac.frameSent, "final: timeout registers nothing");
+        } finally {
+            silent.close();
+        }
+
+        // 合法确认之后对端再发拒绝：配对已入库；登记流程里它不是交接帧，路由不可用、不回确认。
+        Phone late = new Phone(Confirm.ACCEPT_FIRST, FinalScript.FINAL_THEN_REJECT, Frame.VALID);
+        try {
+            expectUnavailable(late, late.enroll(code -> code), "final: reject after the final confirmation");
+        } finally {
+            late.close();
+        }
+
+        // 宿主在等最终确认时打断：不入库。
+        Phone interrupted = new Phone(Confirm.ACCEPT_FIRST, FinalScript.HOLD, Frame.VALID);
+        try {
+            String[] kind = {null};
+            Thread thread = new Thread(() -> {
+                try {
+                    interrupted.enroll(code -> code);
+                } catch (Exception error) {
+                    kind[0] = error.getClass().getSimpleName();
+                }
+            }, "final-interrupted");
+            thread.setDaemon(true);
+            thread.start();
+            long deadline = System.nanoTime() + 10000000000L;
+            while (!interrupted.mac.phoneAccepted && System.nanoTime() < deadline) Thread.sleep(10);
+            Thread.sleep(200);
+            thread.interrupt();
+            thread.join(10000);
+            check("InterruptedException".equals(kind[0]) && interrupted.registered() == 0,
+                "final: host interrupt during the wait registers nothing");
+        } finally {
+            interrupted.close();
+        }
+    }
+
     // MARK: - 显式重配
 
     private static void repair() throws Exception {
@@ -834,16 +1103,39 @@ public final class EnrollmentHandoffCheck {
     // MARK: - 旧接口不变
 
     private static void oldRunUnchanged() throws Exception {
-        // 普通 run 不读交接帧：配对照常登记并返回，帧发不出去也不算失败。
-        Phone phone = new Phone(Confirm.ACCEPT_FIRST, Frame.VALID);
+        // 普通 run：两条 accept 之后还要双方最终确认才登记；不读交接帧、不发交接确认。
+        Phone phone = new Phone(Confirm.ACCEPT_FIRST, Frame.NONE);
         try {
             TrustedPeers.Peer peer = PairingSession.run(PairingTransport.loopbackForTest(3000, 5000, 5000),
                 phone.mac.invitation, phone.mac.port(), phone.key, phone.peers, "Computer", null, code -> code);
             phone.mac.settle();
-            check(peer != null && phone.registered() == 1 && phone.mac.phoneAccepted && phone.mac.failure == null,
-                "old run: registers and returns the peer");
+            check(peer != null && phone.registered() == 1 && phone.mac.phoneAccepted && phone.mac.macFinalSent
+                && phone.mac.phoneFinalSeen && !phone.mac.ackReceived && phone.mac.failure == null,
+                "old run: registers after both final confirmations");
         } finally {
             phone.close();
+        }
+
+        // 普通 run：accept 之后对端先发合法拒绝，不入库。
+        Phone refused = new Phone(Confirm.ACCEPT_FIRST, FinalScript.REJECT, Frame.NONE);
+        try {
+            expectThrown("PairingException", "old run: reject after accept", () -> PairingSession.run(
+                PairingTransport.loopbackForTest(3000, 5000, 5000), refused.mac.invitation, refused.mac.port(),
+                refused.key, refused.peers, "Computer", null, code -> code));
+            check(refused.registered() == 0, "old run: reject after accept registers nothing");
+        } finally {
+            refused.close();
+        }
+
+        // 普通 run：旧端没有确认帧就关闭，不入库。
+        Phone legacy = new Phone(Confirm.ACCEPT_FIRST, FinalScript.CLOSE, Frame.NONE);
+        try {
+            expectThrown("IOException", "old run: old peer closes", () -> PairingSession.run(
+                PairingTransport.loopbackForTest(3000, 5000, 5000), legacy.mac.invitation, legacy.mac.port(),
+                legacy.key, legacy.peers, "Computer", null, code -> code));
+            check(legacy.registered() == 0, "old run: a peer without confirmation registers nothing");
+        } finally {
+            legacy.close();
         }
 
         Phone rejected = new Phone(Confirm.REJECT, Frame.VALID);
@@ -881,7 +1173,7 @@ public final class EnrollmentHandoffCheck {
     // MARK: - 登记失败
 
     private static void registrationFailure() throws Exception {
-        // 对端已在记录里且未撤销：本次登记失败并抛错，不等待交接帧，记录不变。
+        // 对端已在记录里且未撤销：最终确认之后登记失败并抛错，不等待交接帧，记录不变。
         Phone phone = new Phone(Confirm.ACCEPT_FIRST, Frame.VALID);
         try {
             phone.peers.pair(DeviceKeyPublic.parse(phone.mac.key), "Existing", NOW - 10000);

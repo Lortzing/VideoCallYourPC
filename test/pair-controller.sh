@@ -17,7 +17,7 @@ for name in "${sources[@]}"; do
   swift_sources+=("native/$name.swift")
 done
 javac --release 8 -Xlint:-options -classpath "$platform" -d "$out/classes" \
-  "${java_sources[@]}" android/src/{Direct,AndroidKeyStoreBackend}.java android/test/{DeviceKeyCheck,PairingControllerCheck}.java
+  "${java_sources[@]}" android/src/{Direct,AndroidKeyStoreBackend}.java android/test/{MacConfirmation,DeviceKeyCheck,PairingControllerCheck}.java
 run_check java -Djdk.net.hosts.file=/dev/null -cp "$out/classes" com.lortzing.videocall.PairingControllerCheck
 swiftc -DLOOPBACK -parse-as-library native/Link.swift "${swift_sources[@]}" test/PairingControllerCheck.swift -o "$out/check"
 run_check "$out/check"

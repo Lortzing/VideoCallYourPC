@@ -23,7 +23,8 @@ public final class LiveDial {
         DeviceKey key = new DeviceKey("synthetic",new DeviceKeyService(new DeviceKeyCheck.InMemoryBackend()));
         DeviceKeyPublic phone = key.create();
         DataInputStream in = new DataInputStream(System.in);
-        RendezvousClient.Endpoint endpoint = RendezvousClient.endpoint(in.readUTF(),true);
+        String loop = in.readUTF();
+        RendezvousClient.Endpoint endpoint = RendezvousClient.endpoint(loop,true);
         String invitation = in.readUTF();
         int port = in.readUnsignedShort();
         TrustedPeers peers = new TrustedPeers(dir.toFile());
@@ -38,17 +39,10 @@ public final class LiveDial {
         TrustedPeers.Peer record = paired.peer();
         Presence.Target target = Presence.target(key,phone.x963(),peers,record.fingerprintHex(),
             record.publicKey().x963(),record.pairedAtMs());
-        String session = paired.ticket().session();
-        long expiresAt = paired.ticket().expiresAtMs();
-        RendezvousClient.Enrollment enrollment = RendezvousClient.enrollment(endpoint,
-            RendezvousClient.presenceEnrollmentSigner(key,peers,target,Presence.SYSTEM_CLOCK), Presence.SYSTEM_CLOCK);
-        RendezvousClient.Enrollment.Result accepted = enrollment.agree(session,expiresAt);
-        if (accepted.state() != RendezvousClient.Enrollment.State.AGREED || !accepted.complete()) throw new IOException();
-        RendezvousClient.Enrollment.Result enrolled = enrollment.poll(session,expiresAt);
-        if (enrolled.state() != RendezvousClient.Enrollment.State.ROUTE) throw new IOException();
-        // The HTTPS name is a synthetic storage key only. Transport stays on loopback.
-        new PairedRouteStore(dir.toFile(),key,phone.x963(),peers)
-            .save(target,"https://Signal.test:443/v1",enrolled.route());
+        // Only the test adapter uses a loopback transport with a synthetic HTTPS storage key.
+        RouteEnrollment.Result enrolled = new RouteEnrollment(loop,true,"https://Signal.test:443/v1",
+            dir.toFile(),key,phone.x963(),peers,Presence.SYSTEM_CLOCK).enroll(paired);
+        if (enrolled.route() == null) throw new IOException();
         ready();
         waitPeer();
         for (int round = 0; round < 2; ++round) {

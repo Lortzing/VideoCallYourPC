@@ -2,6 +2,21 @@ import Foundation
 import CryptoKit
 import Network
 
+// The synthetic origin is a store key only. Never resolve it or follow a redirect.
+private struct EnrollmentLoop: RendezvousTransport {
+    let origin: URL
+    let loop: URL
+    let transport = URLSessionRendezvousTransport(timeoutSeconds:3,maxResponseBytes:196608)
+    func send(_ request: URLRequest) async throws -> RendezvousHTTPResponse {
+        guard request.url == origin, loop.scheme == "http", loop.host == "127.0.0.1",
+              let port = loop.port.flatMap(UInt16.init(exactly:)),
+              RendezvousClient.isValidEndpoint(loop,testLoopbackPort:port) else { throw LiveDial.Failure.invalid }
+        var local = request
+        local.url = loop
+        return try await transport.send(local)
+    }
+}
+
 @main struct LiveDial {
     enum Failure: Error { case invalid }
     @MainActor static func main() async throws {
@@ -35,10 +50,14 @@ import Network
         let target: @Sendable (TrustedPeer) -> RendezvousTarget = { peer in
             RendezvousTarget(peerID:peer.peerID,peerFingerprint:peer.fingerprint,pairedAtMs:peer.pairedAtMs)
         }
-        let enrollment: @Sendable (TrustedPeer) throws -> EnrollmentClient = { peer in
-            try EnrollmentClient(endpoint:url,signer:signer,target:target(peer),
-                nowMs:clock,testLoopbackPort:UInt16(url.port!))
-        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let origin = URL(string:"https://Signal.test:443/v1")!
+        let workflow = try RouteEnrollment(role:.mac,endpoint:origin,directory:directory,key:key,
+            localKey:local,peers:peers,nowMs:clock,requestTimeout:3,
+            schedule:.init(attempts:20,initialDelayMs:25,maximumDelayMs:250),
+            transport:EnrollmentLoop(origin:origin,loop:url))
+        let provide = workflow.provider
         let slowProvider = CommandLine.arguments.contains("--slow-provider")
         let invite = try PairingInvite(address:CommandLine.arguments[2])
         let channel = PairingTransport(invite,role:.mac)
@@ -51,12 +70,7 @@ import Network
         let paired = try await PairingSession.runWithEnrollment(channel,key:key,store:peers,name:"Android",
             nowMs:clock,provider:{ peer in
                 if slowProvider { try await Task.sleep(for:.milliseconds(5500)) }
-                let enroll = try enrollment(peer)
-                let ticket = try await enroll.challenge()
-                guard try await !enroll.agree(ticket), try await enroll.poll(ticket) == .pending else {
-                    throw Failure.invalid
-                }
-                return PairingSession.Ticket(session:ticket.session,expiresAtMs:ticket.expiresAtMs)
+                return try await provide(peer)
             }) { code in
                 // Out-of-band synthetic comparison. Never part of a pairing or signaling frame.
                 guard reader.readData(ofLength:32) == Data(SHA256.hash(data:Data(code.utf8))) else {
@@ -64,18 +78,9 @@ import Network
                 }
                 return code
             }
-        guard let sent = paired.ticket else { throw Failure.invalid }
-        let ticket = EnrollmentChallenge(session:sent.session,expiresAtMs:sent.expiresAtMs)
         let host = paired.peer
-        let enroll = try enrollment(host)
+        guard case .route(let allocated) = await workflow.complete(paired) else { throw Failure.invalid }
         try waitPeer()
-        guard case .route(let allocated) = try await enroll.poll(ticket) else { throw Failure.invalid }
-        // A synthetic HTTPS origin names the store entry only. No DNS or HTTPS request.
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at:directory) }
-        let store = try PairedRouteStore(directory:directory,signer:signer)
-        try store.save(peerID:host.peerID,peerFingerprint:host.fingerprint,pairedAtMs:host.pairedAtMs,
-                       endpoint:URL(string:"https://Signal.test:443/v1")!,route:allocated)
         let reopened = try PairedRouteStore(directory:directory,signer:signer)
         guard let route = try reopened.route(peerID:host.peerID,peerFingerprint:host.fingerprint,
             pairedAtMs:host.pairedAtMs,endpoint:URL(string:"https://signal.test/v1")!), route == allocated

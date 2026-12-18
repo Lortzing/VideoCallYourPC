@@ -106,20 +106,28 @@ struct EnrollmentHandoffCheck {
     }
 
     /// 只描述状态，不打印会话号、期限或任何输入。
-    static func describe(_ result: Result<PairingSession.Enrollment, Error>) -> String {
-        switch result {
-        case .success(let enrollment):
-            switch enrollment.handoff {
-            case .delivered: return "delivered"
-            case .unavailable(let reason): return "unavailable(\(reason.rawValue))"
-            }
-        case .failure(let error): return "failure(\(type(of: error)))"
-        }
-    }
 
     /// 手机没有收到帧：等待超时，或对端先结束导致通道关闭。
     static func lost(_ handoff: PairingSession.Handoff) -> Bool {
         handoff == .unavailable(.timedOut) || handoff == .unavailable(.receiveFailed)
+    }
+
+    /// Mac 没有报送达：没等到确认、通道关闭，或确认与这一帧不匹配。
+    static func notDelivered(_ handoff: PairingSession.Handoff) -> Bool {
+        handoff == .unavailable(.timedOut) || handoff == .unavailable(.receiveFailed)
+            || handoff == .unavailable(.invalidFrame)
+    }
+
+    static func isFailure(_ error: Error, _ expected: PairingSession.Failure) -> Bool {
+        switch (expected, error) {
+        case (.refused, PairingSession.Failure.refused),
+             (.unexpectedStep, PairingSession.Failure.unexpectedStep),
+             (.invalidTimeout, PairingSession.Failure.invalidTimeout),
+             (.invalidConfirmation, PairingSession.Failure.invalidConfirmation):
+            return true
+        default:
+            return false
+        }
     }
 
     static func refused(_ result: Result<PairingSession.Enrollment, Error>) -> Bool {
@@ -182,6 +190,235 @@ struct EnrollmentHandoffCheck {
         return Outcome(mac: mac, phone: phone, providerPeer: seen.value)
     }
 
+    // MARK: 测试用的手机端
+
+    enum FinalPlan { case valid, wrongKey, garbage, silent, noSeparator, doubleSeparator }
+    enum AckPlan { case valid, wrong, silent, noSeparator }
+
+    struct RawPlan {
+        /// 发出 accept 之后立刻签发拒绝。
+        var rejectAfterAccept = false
+        var final: FinalPlan = .valid
+        var ack: AckPlan = .valid
+    }
+
+    struct RawOutcome {
+        let mac: Result<PairingSession.Enrollment, Error>
+        let phone: TrustedPeer?
+        let providerPeer: TrustedPeer?
+    }
+
+    /// 测试独立构造的最终确认帧：前缀和签名输入都在这里写死，不引用实现里的常量。
+    static func independentFinal(_ role: String, _ prefix: String, key: P256.Signing.PrivateKey,
+                                 macAccept: Data, phoneAccept: Data) throws -> Data {
+        var input = Data("vcypc-final/1|".utf8)
+        input.append(Data(role.utf8))
+        input.append(Data("|".utf8))
+        input.append(Data(SHA256.hash(data: macAccept)))
+        input.append(Data(SHA256.hash(data: phoneAccept)))
+        return Data(prefix.utf8) + (try key.signature(for: input).derRepresentation)
+    }
+
+    /// 按计划完成握手和后续帧，用来制造接受后的拒绝、无效确认和交接失败。
+    /// 核对码只在本进程内通过内存通道比对。
+    static func rawPhone(_ client: PairingTransport, key: P256.Signing.PrivateKey, store: TrustedPeerStore,
+                         codes: AsyncStream<String>, plan: RawPlan) async throws -> TrustedPeer? {
+        try await client.authenticate()
+        let publicKey = DeviceKeyPublic(x963: key.publicKey.x963Representation)!
+        let signer: PairingHandshake.Signer = { try key.signature(for: $0).derRepresentation }
+        let state = try PairingHandshake(role: .phone, key: publicKey, signer: signer,
+                                         invite: await client.receive())
+        try await client.send(state.offer())
+        guard let reveal = try state.receive(await client.receive()) else { throw Failure.mismatch }
+        try await client.send(reveal)
+        var expected = codes.makeAsyncIterator()
+        let digits = try state.checkCode()
+        guard await expected.next() == digits else { throw Failure.mismatch }
+        let accept = try state.confirm(digits)
+        try await client.send(accept)
+        if plan.rejectAfterAccept {
+            try await client.send(state.reject())
+            return nil
+        }
+        let macAccept = try await client.receive()
+        guard try state.receive(macAccept) == nil, state.status().state == .verified else {
+            throw Failure.mismatch
+        }
+        switch plan.final {
+        case .valid:
+            try await client.send(try independentFinal("phone", "VCFC1|", key: key,
+                                                       macAccept: macAccept, phoneAccept: accept))
+        case .wrongKey:
+            try await client.send(try independentFinal("phone", "VCFC1|", key: P256.Signing.PrivateKey(),
+                                                       macAccept: macAccept, phoneAccept: accept))
+            return nil
+        case .noSeparator:
+            try await client.send(try independentFinal("phone", "VCFC1", key: key,
+                                                       macAccept: macAccept, phoneAccept: accept))
+            return nil
+        case .doubleSeparator:
+            try await client.send(try independentFinal("phone", "VCFC1||", key: key,
+                                                       macAccept: macAccept, phoneAccept: accept))
+            return nil
+        case .garbage:
+            try await client.send(Data("VCFC1|not-a-signature".utf8))
+            return nil
+        case .silent:
+            return nil
+        }
+        // 只有对端的最终确认也验过，手机才登记。
+        let macFinal = try await client.receive()
+        guard PairingSession.verifyFinal(macFinal, peerRole: .mac, peerAccept: macAccept,
+                                         macAccept: macAccept, phoneAccept: accept) else {
+            throw Failure.mismatch
+        }
+        let peer = try store.register(state, name: "Mac")
+        let frame = try await client.receive()
+        switch plan.ack {
+        case .valid: try await client.send(Data("VCACK1|".utf8) + Data(SHA256.hash(data: frame)))
+        case .wrong: try await client.send(Data("VCACK1|".utf8) + Data(repeating: 0, count: 32))
+        case .noSeparator: try await client.send(Data("VCACK1".utf8) + Data(SHA256.hash(data: frame)))
+        case .silent: break
+        }
+        return peer
+    }
+
+    /// 测试用的 Mac 端：监听后按计划完成握手和后续帧。
+    static func rawMac(_ server: PairingTransport, key: P256.Signing.PrivateKey, store: TrustedPeerStore,
+                       ready: AsyncStream<NWEndpoint.Port>.Continuation, codes: AsyncStream<String>,
+                       plan: RawPlan) async throws -> TrustedPeer? {
+        try await server.listen(on: .any, timeout: 6) { port in ready.yield(port) }
+        try await server.authenticate()
+        let publicKey = DeviceKeyPublic(x963: key.publicKey.x963Representation)!
+        let signer: PairingHandshake.Signer = { try key.signature(for: $0).derRepresentation }
+        let state = try PairingHandshake(role: .mac, key: publicKey, signer: signer,
+                                         pairingID: UUID().uuidString)
+        try await server.send(state.invite())
+        guard let answer = try state.receive(await server.receive()) else { throw Failure.mismatch }
+        try await server.send(answer)
+        _ = try state.receive(await server.receive())
+        let digits = try state.checkCode()
+        var expected = codes.makeAsyncIterator()
+        guard await expected.next() == digits else { throw Failure.mismatch }
+        let accept = try state.confirm(digits)
+        try await server.send(accept)
+        if plan.rejectAfterAccept {
+            try await server.send(state.reject())
+            return nil
+        }
+        let phoneAccept = try await server.receive()
+        guard try state.receive(phoneAccept) == nil, state.status().state == .verified else {
+            throw Failure.mismatch
+        }
+        switch plan.final {
+        case .valid:
+            try await server.send(try independentFinal("mac", "VCFC1|", key: key,
+                                                      macAccept: accept, phoneAccept: phoneAccept))
+        case .wrongKey:
+            try await server.send(try independentFinal("mac", "VCFC1|", key: P256.Signing.PrivateKey(),
+                                                      macAccept: accept, phoneAccept: phoneAccept))
+            return nil
+        case .noSeparator:
+            try await server.send(try independentFinal("mac", "VCFC1", key: key,
+                                                      macAccept: accept, phoneAccept: phoneAccept))
+            return nil
+        case .doubleSeparator:
+            try await server.send(try independentFinal("mac", "VCFC1||", key: key,
+                                                      macAccept: accept, phoneAccept: phoneAccept))
+            return nil
+        case .garbage:
+            try await server.send(Data("VCFC1|not-a-signature".utf8))
+            return nil
+        case .silent:
+            return nil
+        }
+        let phoneFinal = try await server.receive()
+        guard PairingSession.verifyFinal(phoneFinal, peerRole: .phone, peerAccept: phoneAccept,
+                                         macAccept: accept, phoneAccept: phoneAccept) else {
+            throw Failure.mismatch
+        }
+        let peer = try store.register(state, name: "Phone")
+        let frame = PairingSession.encode(ticket)!
+        try await server.send(frame)
+        guard try await server.receive() == Data("VCACK1|".utf8) + Data(SHA256.hash(data: frame)) else {
+            throw Failure.mismatch
+        }
+        return peer
+    }
+
+    /// 一轮：手机走业务接口，Mac 是上面的测试端。
+    static func roundRawMac(_ rig: Rig, _ options: Options, _ plan: RawPlan) async throws -> RawOutcome {
+        let invite = try PairingInvite(address: options.address)
+        let server = PairingTransport(invite, role: .mac)
+        let client = PairingTransport(try PairingInvite(text: invite.text), role: .phone)
+        defer { server.close(); client.close() }
+        let (ports, ready) = AsyncStream<NWEndpoint.Port>.makeStream()
+        let (codes, compare) = AsyncStream<String>.makeStream()
+        let host = Task { () throws -> TrustedPeer? in
+            defer { ready.finish(); compare.finish() }
+            return try await rawMac(server, key: rig.mac, store: rig.macStore, ready: ready,
+                                    codes: codes, plan: plan)
+        }
+        var iterator = ports.makeAsyncIterator()
+        guard let port = await iterator.next() else {
+            host.cancel()
+            throw Failure.timeout
+        }
+        try client.connect(port: port)
+        let mobile = Task { () throws -> PairingSession.Enrollment in
+            try await PairingSession.exchangeWithEnrollment(
+                client, key: rig.phonePub, signer: { try rig.phone.signature(for: $0).derRepresentation },
+                store: rig.phoneStore, name: "Mac", nowMs: { options.phoneNow },
+                timeout: options.timeout) { digits in
+                    compare.yield(digits)
+                    return digits
+                }
+        }
+        let phone = await mobile.result
+        let mac = try await host.value
+        return RawOutcome(mac: phone, phone: mac, providerPeer: nil)
+    }
+
+    /// 一轮：Mac 走业务接口，手机是上面的测试端。
+    static func roundRaw(_ rig: Rig, _ options: Options, _ plan: RawPlan) async throws -> RawOutcome {
+        let invite = try PairingInvite(address: options.address)
+        let server = PairingTransport(invite, role: .mac)
+        let client = PairingTransport(try PairingInvite(text: invite.text), role: .phone)
+        defer { server.close(); client.close() }
+        let (ports, ready) = AsyncStream<NWEndpoint.Port>.makeStream()
+        let (codes, compare) = AsyncStream<String>.makeStream()
+        let seen = Box<TrustedPeer?>(nil)
+        let source = options.provider
+        let host = Task { () throws -> PairingSession.Enrollment in
+            defer { ready.finish(); compare.finish() }
+            try await server.listen(on: .any, timeout: 6) { port in ready.yield(port) }
+            return try await PairingSession.exchangeWithEnrollment(
+                server, key: rig.macPub, signer: { try rig.mac.signature(for: $0).derRepresentation },
+                store: rig.macStore, name: "Phone", nowMs: { options.macNow },
+                provider: { peer in
+                    seen.value = peer
+                    guard let source else { throw Failure.mismatch }
+                    return try await source(peer)
+                },
+                timeout: options.timeout) { digits in
+                    compare.yield(digits)
+                    return digits
+                }
+        }
+        var iterator = ports.makeAsyncIterator()
+        guard let port = await iterator.next() else {
+            host.cancel()
+            throw Failure.timeout
+        }
+        try client.connect(port: port)
+        let mobile = Task { () throws -> TrustedPeer? in
+            try await rawPhone(client, key: rig.phone, store: rig.phoneStore, codes: codes, plan: plan)
+        }
+        let mac = await host.result
+        let phone = try await mobile.value
+        return RawOutcome(mac: mac, phone: phone, providerPeer: seen.value)
+    }
+
     // MARK: 入口
 
     static func main() async {
@@ -195,17 +432,28 @@ struct EnrollmentHandoffCheck {
             ("reject", reject),
             ("disconnect", disconnect),
             ("ordinary", ordinary),
+            ("final", finalConfirmation),
+            ("mirrored", mirrored),
+            ("ack", acknowledgement),
         ]
-        for (name, stage) in stages {
-            do {
-                try await stage()
-                print("EnrollmentHandoff \(name) passed")
-            } catch {
-                print("EnrollmentHandoff \(name) failed: \(type(of: error))")
-                exit(1)
+        // 可选参数：阶段名和重复次数。只用于加压复跑，不改变默认行为。
+        let arguments = CommandLine.arguments.dropFirst()
+        let selected = arguments.first.map { name in stages.filter { $0.0 == name } } ?? stages
+        let repeats = arguments.dropFirst().first.flatMap(Int.init) ?? 1
+        for _ in 0..<max(1, repeats) {
+            for (name, stage) in selected {
+                do {
+                    try await stage()
+                    if repeats == 1 { print("EnrollmentHandoff \(name) passed") }
+                } catch {
+                    print("EnrollmentHandoff \(name) failed: \(type(of: error))")
+                    exit(1)
+                }
             }
         }
-        print("EnrollmentHandoff synthetic checks passed")
+        print(selected.isEmpty ? "EnrollmentHandoff: no such stage"
+              : repeats == 1 ? "EnrollmentHandoff synthetic checks passed"
+              : "EnrollmentHandoff \(selected[0].0) repeated \(repeats) times passed")
     }
 
     // MARK: 帧
@@ -259,7 +507,7 @@ struct EnrollmentHandoffCheck {
 
     static func delivered() async throws {
         for address in ["127.0.0.1", "::1"] {
-            for (label, options) in [("simultaneous", Options()),
+            for (_, options) in [("simultaneous", Options()),
                                      ("phone-first", Options(macDelay: .milliseconds(150))),
                                      ("mac-first", Options(phoneDelay: .milliseconds(150)))] {
                 let rig = try rig()
@@ -277,8 +525,7 @@ struct EnrollmentHandoffCheck {
                       mac.peer.key == rig.phonePub, phone.peer.key == rig.macPub,
                       try rig.macStore.count() == 1, try rig.phoneStore.count() == 1
                 else { throw Failure.mismatch }
-                _ = label
-            }
+                }
         }
     }
 
@@ -397,8 +644,14 @@ struct EnrollmentHandoffCheck {
             options.phoneNow = phoneNow
             options.provider = { _ in ticket }
             let outcome = try await round(rig, options)
-            guard try handoff(outcome.mac) == .delivered(ticket),
-                  try handoff(outcome.phone) == expected,
+            let mac = try handoff(outcome.mac)
+            if case .delivered = expected {
+                guard mac == .delivered(ticket) else { throw Failure.mismatch }
+            } else {
+                // 手机没有确认收到：Mac 保留已登记的对端，但路由不可用。
+                guard notDelivered(mac) else { throw Failure.mismatch }
+            }
+            guard try handoff(outcome.phone) == expected,
                   try rig.macStore.count() == 1, try rig.phoneStore.count() == 1
             else { throw Failure.mismatch }
         }
@@ -443,6 +696,122 @@ struct EnrollmentHandoffCheck {
         guard case .failure = outcome.mac, elapsed < 2,
               try rig.macStore.count() == 0, try rig.phoneStore.count() == 0,
               outcome.providerPeer == nil
+        else { throw Failure.mismatch }
+    }
+
+    // MARK: 入库前的最终确认
+
+    // accept 之后对端先发合法拒绝、发来无效签名或不发确认：两秒内结束，都不登记，provider 不被调用。
+    @MainActor
+    static func finalConfirmation() async throws {
+        let plans: [(RawPlan, PairingSession.Failure?)] = [
+            (RawPlan(rejectAfterAccept: true), .refused),
+            (RawPlan(final: .wrongKey), .invalidConfirmation),
+            (RawPlan(final: .garbage), .invalidConfirmation),
+            (RawPlan(final: .noSeparator), .invalidConfirmation),
+            (RawPlan(final: .doubleSeparator), .invalidConfirmation),
+            (RawPlan(final: .silent), nil),
+        ]
+        for (plan, expected) in plans {
+            let rig = try rig()
+            defer { try? FileManager.default.removeItem(at: rig.root) }
+            var options = Options()
+            options.provider = { _ in ticket }
+            let started = Date()
+            let outcome = try await roundRaw(rig, options, plan)
+            let elapsed = Date().timeIntervalSince(started)
+            // 拒绝、无效确认两秒内结束；对端完全不发确认时等最终确认的时限。
+            let bound: TimeInterval = expected == nil ? PairingSession.finalConfirmTimeout + 2 : 2
+            guard case .failure(let error) = outcome.mac, elapsed < bound, outcome.phone == nil,
+                  outcome.providerPeer == nil,
+                  try rig.macStore.count() == 0, try rig.phoneStore.count() == 0
+            else { throw Failure.mismatch }
+            if let expected {
+                guard isFailure(error, expected) else { throw Failure.mismatch }
+            }
+        }
+        // 合法的确认：两端都登记，交接照常完成。
+        let rig = try rig()
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        var options = Options()
+        options.provider = { _ in ticket }
+        let outcome = try await roundRaw(rig, options, RawPlan())
+        guard try handoff(outcome.mac) == .delivered(ticket), outcome.phone?.key == rig.macPub,
+              outcome.providerPeer?.peerID == hex(rig.phonePub.fingerprint),
+              try rig.macStore.count() == 1, try rig.phoneStore.count() == 1
+        else { throw Failure.mismatch }
+    }
+
+    // MARK: 镜像：Mac 端在 accept 之后拒绝或发来无效确认
+
+    // 两端同时确认，Mac 发出 accept 后立刻签发拒绝：手机两秒内以 refused 结束，不入库。
+    // Mac 发来无效签名或不发确认：手机不登记。合法时两端都登记，手机拿到挑战并确认。
+    @MainActor
+    static func mirrored() async throws {
+        let plans: [(RawPlan, PairingSession.Failure?)] = [
+            (RawPlan(rejectAfterAccept: true), .refused),
+            (RawPlan(final: .wrongKey), .invalidConfirmation),
+            (RawPlan(final: .noSeparator), .invalidConfirmation),
+            (RawPlan(final: .silent), nil),
+        ]
+        for (plan, expected) in plans {
+            let rig = try rig()
+            defer { try? FileManager.default.removeItem(at: rig.root) }
+            let started = Date()
+            let outcome = try await roundRawMac(rig, Options(), plan)
+            let elapsed = Date().timeIntervalSince(started)
+            let bound: TimeInterval = expected == nil ? PairingSession.finalConfirmTimeout + 2 : 2
+            guard case .failure(let error) = outcome.mac, elapsed < bound, outcome.phone == nil,
+                  try rig.macStore.count() == 0, try rig.phoneStore.count() == 0
+            else { throw Failure.mismatch }
+            if let expected {
+                guard isFailure(error, expected) else { throw Failure.mismatch }
+            }
+        }
+        let rig = try rig()
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        let outcome = try await roundRawMac(rig, Options(), RawPlan())
+        guard try handoff(outcome.mac) == .delivered(ticket), outcome.phone?.key == rig.phonePub,
+              try rig.macStore.count() == 1, try rig.phoneStore.count() == 1
+        else { throw Failure.mismatch }
+    }
+
+    // MARK: 手机对挑战的确认
+
+    // Mac 只有收到与这一帧匹配的确认才报送达；否则保留已登记的对端，路由不可用。
+    @MainActor
+    static func acknowledgement() async throws {
+        for (plan, expected) in [(AckPlan.wrong, PairingSession.Handoff.unavailable(.invalidFrame)),
+                                 (AckPlan.noSeparator, PairingSession.Handoff.unavailable(.invalidFrame)),
+                                 (AckPlan.silent, PairingSession.Handoff.unavailable(.timedOut))] {
+            let rig = try rig()
+            defer { try? FileManager.default.removeItem(at: rig.root) }
+            var options = Options()
+            options.provider = { _ in ticket }
+            let started = Date()
+            let outcome = try await roundRaw(rig, options, RawPlan(ack: plan))
+            let elapsed = Date().timeIntervalSince(started)
+            guard try handoff(outcome.mac) == expected, elapsed < 5, outcome.phone?.key == rig.macPub,
+                  try rig.macStore.count() == 1, try rig.phoneStore.count() == 1
+            else { throw Failure.mismatch }
+        }
+        // 确认帧的字节：VCACK1| 后接这一帧的 SHA256，分隔符只出现一次。
+        let frame = PairingSession.encode(ticket)!
+        guard PairingSession.ackFrame(for: frame)
+                == Data("VCACK1|".utf8) + Data(SHA256.hash(data: frame)) else { throw Failure.mismatch }
+        // 确认帧的字节：VCFC1| 后接原始 DER 签名。
+        let mac = P256.Signing.PrivateKey()
+        let signed = try independentFinal("mac", "VCFC1|", key: mac, macAccept: Data([1]), phoneAccept: Data([2]))
+        guard signed.prefix(6) == Data("VCFC1|".utf8), signed.count > 6, signed.count <= 6 + 72,
+              PairingSession.verifyFinal(signed, peerRole: .mac,
+                                         peerAccept: try PairingWire.encode(PairingMessage(
+                                            protocolName: PairingWire.protocolName, role: .mac, step: .accept,
+                                            pairing: "p", key: DeviceKeyPublic(x963: mac.publicKey.x963Representation)!,
+                                            commitment: Data(repeating: 0, count: 32), nonce: nil,
+                                            previous: Data(repeating: 0, count: 32),
+                                            signature: Data(repeating: 1, count: 64)).signed(
+                                                with: try mac.signature(for: Data([9])).derRepresentation)),
+                                         macAccept: Data([1]), phoneAccept: Data([2]))
         else { throw Failure.mismatch }
     }
 

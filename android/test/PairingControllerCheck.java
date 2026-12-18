@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 // 运行（android.jar 只在编译时需要，用来检查真实 Keystore 适配层的引用）：
 //   javac --release 8 -classpath .local/direct/android-35/android.jar:android/third_party/zxing/core-3.5.4.jar \
 //     -d .local/phase1-android/classes android/src/{Direct,DeviceKey,TrustedPeers,Pairing*,InvitationQR,AndroidKeyStoreBackend}.java \
-//     android/test/{DeviceKeyCheck,PairingControllerCheck}.java
+//     android/test/{DeviceKeyCheck,MacConfirmation,PairingControllerCheck}.java
 //   java -Djdk.net.hosts.file=/dev/null -cp .local/phase1-android/classes:android/third_party/zxing/core-3.5.4.jar \
 //     com.lortzing.videocall.PairingControllerCheck
 public final class PairingControllerCheck {
@@ -1000,7 +1000,7 @@ public final class PairingControllerCheck {
 
     /** 双方都确认之后电脑保存并立即关闭：这是正常断开，必须完成登记。 */
     private static void normalCloseAfterBothConfirmed() throws Exception {
-        // 电脑先接受，本机确认后电脑收到 accept 就关闭。
+        // 电脑先接受，本机确认后电脑完成最终确认就关闭。
         File first = temp();
         Mac early = new Mac(LOOPBACK_V4, "accept-then-close", null);
         try {
@@ -1023,7 +1023,7 @@ public final class PairingControllerCheck {
             delete(first);
         }
 
-        // 本机先确认，电脑接受后立即关闭。
+        // 本机先确认，电脑最终确认后立即关闭。
         File second = temp();
         Mac hold = new Mac(LOOPBACK_V4, "hold-then-close", null);
         try {
@@ -1329,8 +1329,8 @@ public final class PairingControllerCheck {
      *   reject-now     收到 reveal 后立即发 reject，不等 release()（mac-declines 立即拒绝）。
      *   accept-then-hangup   立即发 accept，收到 release() 后断开（手机还在等待本机确认）。
      *   accept-then-reject   立即发 accept，收到 release() 后发 reject。
-     *   accept-then-close    立即发 accept，收到手机的 accept 后立即关闭（双方确认后的正常断开）。
-     *   hold-then-close      等到手机的 accept，收到 release() 后发 accept 并立即关闭。
+     *   accept-then-close    立即发 accept，完成最终确认后立即关闭（双方确认后的正常断开）。
+     *   hold-then-close      等到手机的 accept，收到 release() 后发 accept 并在最终确认后关闭。
      *   mute          只完成通道认证，之后不发任何消息，直到连接关闭。
      */
     private static final class Mac implements Closeable {
@@ -1489,6 +1489,7 @@ public final class PairingControllerCheck {
                 if (mode.equals("accept-then-close")) {
                     require(receive(framing), PairingWire.Step.ACCEPT, head);
                     events.offer("phone-accepted");
+                    finish(framing);
                     accepted.close();
                     return;
                 }
@@ -1503,6 +1504,7 @@ public final class PairingControllerCheck {
                 events.offer("phone-accepted");
                 awaitRelease();
                 framing.send(signed(pairing, PairingWire.Step.ACCEPT, commitment, null, head));
+                finish(framing);
                 accepted.close();
                 return;
             } else if (mode.equals("hold") || mode.equals("reject-after")) {
@@ -1546,8 +1548,17 @@ public final class PairingControllerCheck {
             if (!release.await(WAIT_MS, TimeUnit.MILLISECONDS)) throw new IllegalStateException("not released");
         }
 
-        /** 读到最后：手机已验签的 accept / reject 记为事件，其余步骤忽略，连接关闭为止。 */
+        private byte[] macAccept, phoneAccept;
+
+        private void finish(MacFraming framing) throws Exception {
+            framing.send(MacConfirmation.reply(key,macAccept,phoneAccept,framing.read(1,1024)));
+        }
+
         private void drain(MacFraming framing) throws Exception {
+            if (macAccept != null) {
+                if (phoneAccept == null) note(receive(framing));
+                if (phoneAccept != null) finish(framing);
+            }
             while (true) note(receive(framing));
         }
 
@@ -1560,6 +1571,7 @@ public final class PairingControllerCheck {
         private PairingWire.Message receive(MacFraming framing) throws Exception {
             PairingWire.Message message = PairingWire.decode(framing.read(1, 1024));
             if (!PairingWire.verify(message)) throw new IllegalStateException("bad signature");
+            if (message.step() == PairingWire.Step.ACCEPT) phoneAccept = PairingWire.encode(message);
             return message;
         }
 
@@ -1578,7 +1590,9 @@ public final class PairingControllerCheck {
             Signature signer = Signature.getInstance("SHA256withECDSA");
             signer.initSign(key.getPrivate());
             signer.update(PairingWire.signingInput(unsigned));
-            return PairingWire.encode(unsigned.withSignature(signer.sign()));
+            byte[] signed = PairingWire.encode(unsigned.withSignature(signer.sign()));
+            if (step == PairingWire.Step.ACCEPT) macAccept = signed;
+            return signed;
         }
     }
 
