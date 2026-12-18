@@ -55,16 +55,14 @@ final class RTCService {
         self.caller = caller
         guard try await host.poll() == .available else { throw Failure.invalid }
         let id = try await caller.dial()
-        guard try await host.poll() == .incoming(id) else { throw Failure.invalid }
+        guard try await host.waitForIncoming() == id else { throw Failure.invalid }
         self.call = id
         return (id.session,UInt64(id.expiresAtMs))
     }
     @MainActor func exchange(_ sdp:String, offer:Bool) async throws -> String {
         guard let host, let caller, let call else { throw Failure.invalid }
         try await (offer ? host : caller).submit(sdp,for:call)
-        guard case .verified(let id,let verified) = try await (offer ? caller : host).poll(),
-              id == call else { throw Failure.invalid }
-        return verified
+        return try await (offer ? caller : host).waitForDescription(call)
     }
     @MainActor func side(mac:Bool) throws -> (RendezvousFlow,RendezvousCall) {
         guard let call, let flow = mac ? host : caller else { throw Failure.invalid }

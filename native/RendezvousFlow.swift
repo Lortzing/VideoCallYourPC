@@ -55,7 +55,14 @@ import Foundation
             try check(token)
             return result
         } catch {
-            if generation == token { invalidate() }
+            if generation == token {
+                let abandoned = call
+                invalidate()
+                if let abandoned, Task.isCancelled || error is CancellationError {
+                    // The cancelled request must not cancel its own cleanup.
+                    await Task { try? await self.hangup(abandoned) }.value
+                }
+            }
             throw error
         }
     }
@@ -76,26 +83,82 @@ import Foundation
 
     func poll() async throws -> Event {
         guard phase != .connected else { throw RendezvousError.invalidRequest }
+        return try await perform { try await snapshot($0) }
+    }
+
+    // One structured task owns the slot through sleeps and requests. The caller
+    // cancels and awaits that task before withdrawing the registration.
+    typealias Pause = @MainActor (Duration) async throws -> Void
+
+    func waitForIncoming(pause:Pause = { try await Task.sleep(for:$0) }) async throws -> RendezvousCall {
+        guard role == .mac, call == nil else { throw RendezvousError.invalidRequest }
         return try await perform { token in
-            let mac = client.signer.role == .mac
-            let result = try await (mac ? client.register(expecting:call) : client.lookup(expecting:call))
-            try check(token)
-            switch result {
-            case .offline: return .offline
-            case .online, .registered: return .available
-            case .incoming(let id):
-                guard mac, call == nil, retired[id.session] == nil else { return .waiting }
-                try bind(id)
-                return .incoming(id)
-            case .snapshot(let id, let packet):
-                // A phone never adopts an offer for a dial it did not start.
-                guard id == call, let description else { return .waiting }
-                guard mac ? phase == .answer : phase == .offer else { return .waiting }
-                let sdp = try description.receive(packet.packet)
-                phase = mac ? .ready : .answer
-                return .verified(id,sdp)
-            case .dialed: throw RendezvousError.malformedResponse
+            var delay = 1
+            while true {
+                try check(token)
+                do {
+                    switch try await snapshot(token) {
+                    case .incoming(let id): return id
+                    case .available, .waiting: delay = 1
+                    default: throw RendezvousError.malformedResponse
+                    }
+                } catch RendezvousError.transport {
+                    try check(token)
+                    delay = min(8,delay * 2)
+                }
+                try await pause(.seconds(delay))
             }
+        }
+    }
+
+    func withdraw() async throws {
+        guard role == .mac, call == nil else { throw RendezvousError.invalidRequest }
+        try await perform { _ in
+            guard case .offline = try await client.goOffline() else { throw RendezvousError.malformedResponse }
+        }
+    }
+
+    func waitForDescription(_ id:RendezvousCall, pause:Pause = { try await Task.sleep(for:$0) }) async throws -> String {
+        guard call == id, phase == (role == .mac ? .answer : .offer) else { throw RendezvousError.callMismatch }
+        return try await perform { token in
+            var delay:Int64 = 250
+            while true {
+                try check(token)
+                do {
+                    switch try await snapshot(token) {
+                    case .verified(let current,let sdp) where current == id: return sdp
+                    case .waiting: delay = 250
+                    default: throw RendezvousError.callMismatch
+                    }
+                } catch RendezvousError.transport {
+                    // Only repeat a lookup/registration, never dial or submit.
+                    try check(token)
+                    delay = min(2000,delay * 2)
+                }
+                try await pause(.milliseconds(min(delay,id.expiresAtMs-last)))
+            }
+        }
+    }
+
+    private func snapshot(_ token:UUID) async throws -> Event {
+        let mac = client.signer.role == .mac
+        let result = try await (mac ? client.register(expecting:call) : client.lookup(expecting:call))
+        try check(token)
+        switch result {
+        case .offline: return .offline
+        case .online, .registered: return .available
+        case .incoming(let id):
+            guard mac, call == nil, retired[id.session] == nil else { return .waiting }
+            try bind(id)
+            return .incoming(id)
+        case .snapshot(let id, let packet):
+            // A phone never adopts an offer for a dial it did not start.
+            guard id == call, let description else { return .waiting }
+            guard mac ? phase == .answer : phase == .offer else { return .waiting }
+            let sdp = try description.receive(packet.packet)
+            phase = mac ? .ready : .answer
+            return .verified(id,sdp)
+        case .dialed: throw RendezvousError.malformedResponse
         }
     }
 

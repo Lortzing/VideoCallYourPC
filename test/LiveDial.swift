@@ -35,12 +35,13 @@ import CryptoKit
         try utf(service.url.absoluteString)
         try utf(service.routeID)
         try waitPeer()
-        guard case .incoming(let id) = try await flow.poll(), try await flow.poll() == .waiting else { throw Failure.invalid }
+        let id = try await flow.waitForIncoming()
+        guard try await flow.poll() == .waiting else { throw Failure.invalid }
         let sdp = RendezvousClientCheck.syntheticSDP(String(repeating:"11:",count:31)+"11",setup:"actpass",port:50001)
         try await flow.submit(sdp,for:id)
         try ready()
         try waitPeer()
-        guard try await flow.poll() == .verified(id,sdp.replacingOccurrences(of:"setup:actpass",with:"setup:active"))
+        guard try await flow.waitForDescription(id) == sdp.replacingOccurrences(of:"setup:actpass",with:"setup:active")
         else { throw Failure.invalid }
         try await flow.claim(id)
         try ready()
@@ -54,6 +55,7 @@ import CryptoKit
         try await flow.stop()
         try ready()
         try waitPeer()
+        try await flow.withdraw()
         java.waitUntilExit()
         guard java.terminationStatus == 0 else { throw Failure.invalid }
         print("Swift Mac / JVM phone HTTP dial, signed SDP, both hangups and stale offer rejection passed")

@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Network
+import os
 
 // 合成检查：只用内存软件密钥、内存可信记录、临时数据和 127.0.0.1 随机端口。
 // 不访问外网、真实设备、真实钥匙串或 UI，不录屏、不取音频，不打印密钥、挑战、会话、签名、SDP 或地址。
@@ -308,6 +309,62 @@ struct RendezvousClientCheck {
             stub.owner = owner
             await expectError(.callMismatch,"stop during outstanding poll") { _ = try await owner.poll() }
             check(owner.call == nil,"late result cannot restore stopped call")
+            let queue = StubTransport([ticket(.register), status(), ticket(.register), incoming])
+            let idle = RendezvousFlow(try stubClient(pair.mac,queue))
+            var sleeps = [Duration]()
+            let ring = try await idle.waitForIncoming { duration in
+                sleeps.append(duration)
+                await expectError(.busy,"no concurrent standby") { _ = try await idle.waitForIncoming() }
+                await expectError(.busy,"no withdrawal during standby") { try await idle.withdraw() }
+            }
+            check(sleeps == [.seconds(1)] && idle.call == ring && queue.requests.count == 4,"standby renews until ring")
+            await expectError(.invalidRequest,"no withdrawal during ring") { try await idle.withdraw() }
+            await expectError(.callMismatch,"no answer before offer") { _ = try await idle.waitForDescription(ring) }
+            let empty = StubTransport([String]())
+            let retry = RendezvousFlow(try stubClient(pair.mac,empty))
+            var delays = [Duration]()
+            await expectError(.callMismatch,"stop during backoff") {
+                _ = try await retry.waitForIncoming { duration in
+                    delays.append(duration)
+                    if delays.count == 4 { retry.invalidate() }
+                }
+            }
+            check(delays == [.seconds(2),.seconds(4),.seconds(8),.seconds(8)] && empty.requests.count == 4,"bounded retry")
+            let cancellation = StubTransport([ticket(.register),status(),ticket(.offline),status(online:false,lease:0)])
+            let cancellable = RendezvousFlow(try stubClient(pair.mac,cancellation))
+            let standby = Task { @MainActor in
+                try await cancellable.waitForIncoming { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+            do {
+                _ = try await standby.value
+                check(false,"cancelled standby delivered a call")
+            } catch RendezvousError.callMismatch {
+                check(cancellation.requests.count == 2,"cancelled standby did not renew")
+            }
+            try await cancellable.withdraw()
+            check(cancellation.requests.count == 4,"withdraw after cancellation")
+            let phone = RendezvousFlow(try stubClient(pair.phone,empty))
+            await expectError(.invalidRequest,"phone cannot register") { _ = try await phone.waitForIncoming() }
+            await expectError(.invalidRequest,"phone cannot withdraw") { try await phone.withdraw() }
+            let shortDial = "{\"session\":\"\(hexSession(9))\",\"expiresAt\":\(now+600)}"
+            let outage = StubTransport([ticket(.dial),shortDial])
+            let clock = OSAllocatedUnfairLock(initialState:now)
+            let waiting = RendezvousFlow(try RendezvousClient(endpoint:endpoint,routeID:route,
+                signer:pair.phone.signer,target:pair.phone.target,nowMs:{clock.withLock { $0 }},
+                testLoopbackPort:54321,transport:outage))
+            let pending = try await waiting.dial()
+            var backoff = [Duration]()
+            await expectError(.callExpired,"network outage cannot extend dial") {
+                _ = try await waiting.waitForDescription(pending) { delay in
+                    backoff.append(delay)
+                    let advance:Int64 = backoff.count == 1 ? 500 : 100
+                    clock.withLock { $0 += advance }
+                }
+            }
+            check(backoff == [.milliseconds(500),.milliseconds(100)] && waiting.call == nil &&
+                outage.requests.count == 4,"retry only until original deadline")
         } catch { check(false,"late response fixture") }
     }
 
@@ -1092,12 +1149,20 @@ struct RendezvousClientCheck {
             let first = try await caller.dial()
             let ring = try await host.poll(), repeatRing = try await host.poll()
             check(ring == .incoming(first) && repeatRing == .waiting, "ring once")
-            try await host.submit(offer,for:first)
+            // Deliver the offer only after the phone has observed the pending slot.
             let other = RendezvousFlow(phoneClient)
             let unsolicited = try await other.poll()
             check(unsolicited == .waiting && other.call == nil, "never adopt someone else's dial")
-            let verified = try await caller.poll(), repeated = try await caller.poll()
-            check(verified == .verified(first,offer) && repeated == .waiting, "offer verified once")
+            var waits = 0
+            let verified = try await caller.waitForDescription(first) { duration in
+                waits += 1
+                check(duration == .milliseconds(250),"waiting for offer")
+                try await host.submit(offer,for:first)
+            }
+            let unsolicitedOffer = try await other.poll()
+            check(unsolicitedOffer == .waiting && other.call == nil, "never adopt someone else's offer")
+            let repeated = try await caller.poll()
+            check(waits == 1 && verified == offer && repeated == .waiting, "offer verified once")
             try await caller.submit(answer,for:first)
             let verifiedAnswer = try await host.poll()
             check(verifiedAnswer == .verified(first,answer), "answer verified")
@@ -1110,6 +1175,20 @@ struct RendezvousClientCheck {
                 _ = try await macClient.register(expecting:first)
             }
             host.invalidate()
+            let cancelledID = try await caller.dial()
+            let pendingAnswer = Task { @MainActor in
+                try await caller.waitForDescription(cancelledID) { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    try Task.checkCancellation()
+                }
+            }
+            do {
+                _ = try await pendingAnswer.value
+                check(false,"cancelled answer wait succeeded")
+            } catch is CancellationError {
+                let afterCancel = try await host.poll()
+                check(afterCancel == .available && caller.call == nil,"cancelled wait releases remote slot")
+            }
             let second = try await caller.dial()
             let next = try await host.poll()
             check(next == .incoming(second) && first != second, "redial has fresh identity")
