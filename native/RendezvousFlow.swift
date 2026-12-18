@@ -58,7 +58,7 @@ import Foundation
             if generation == token {
                 let abandoned = call
                 invalidate()
-                if let abandoned, Task.isCancelled || error is CancellationError {
+                if let abandoned, let now = try? client.clock(), now >= last, now < abandoned.expiresAtMs {
                     // The cancelled request must not cancel its own cleanup.
                     await Task { try? await self.hangup(abandoned) }.value
                 }

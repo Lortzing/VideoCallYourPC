@@ -1189,6 +1189,15 @@ struct RendezvousClientCheck {
                 let afterCancel = try await host.poll()
                 check(afterCancel == .available && caller.call == nil,"cancelled wait releases remote slot")
             }
+            let interrupted = try await caller.dial()
+            _ = try await host.waitForIncoming()
+            try await host.submit(offer,for:interrupted)
+            await expectError(.invalidRequest,"abort Mac answer wait") {
+                _ = try await host.waitForDescription(interrupted) { _ in throw RendezvousError.invalidRequest }
+            }
+            caller.invalidate()
+            let cleared = try await host.poll()
+            check(cleared == .available,"failed answer wait releases offer")
             let second = try await caller.dial()
             let next = try await host.poll()
             check(next == .incoming(second) && first != second, "redial has fresh identity")

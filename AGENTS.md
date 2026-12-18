@@ -55,3 +55,4 @@
 - N03 业务回归用 `bash test/rendezvous-client.sh`。Swift 和 Java 客户端只在显式测试配置下允许回环 HTTP。test/LiveDial.swift 与 android/test/LiveDial.java 的管道仅引导临时公钥、回环服务位置和同步信号。协商必须经过真实 /v1，禁止把私钥、请求体或响应体写到日志。
 - 一个配对使用一个 RendezvousFlow，Android 每次拨号创建独立 RendezvousDial。停止先使本地结果失效，收到的描述必须验签。换钥用宿主 replace(oldId,phoneKey) 关闭旧路由。禁止把登记、通道交接或出画面当作自动接听授权。
 - Mac 等待来电用 RendezvousFlow.waitForIncoming，双方等待签名描述用 waitForDescription。测试仅用注入时钟与隔离回环，覆盖退避、取消、撤销登记和截止时间。原生交接前核对 UI_REVIEW.md 与 GEMINI_UI_V2.md，演示状态不能直接作为授权。
+- 协商中途失败后对仍有效且可信的当前会话尝试签名挂断，禁止清理旧会话时下线整个路由。用 test/rendezvous-client.sh 覆盖手机取消和 Mac 已发 offer 后中止。
