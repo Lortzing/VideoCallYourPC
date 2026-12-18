@@ -55,6 +55,25 @@ test('two authenticated polls, signed data-only offer and answer, replay and han
  assert.ok(!(await p.poll('lookup')).call)
  await assert.rejects(p.signal(call,'mac',offer),/rejected/)
 })
+for(const first of ['lookup','register']){
+ test(`expired offer clears on first ${first} without hangup and permits same-phone redial`,async t=>{
+  const {pair,advance}=await setup(t),p=pair()
+  await p.poll('register')
+  const old=await p.poll('dial')
+  await p.signal(old,'mac',offer)
+  advance(29999)
+  assert.ok((await p.poll('lookup')).call?.packet)
+  await assert.rejects(p.poll('dial'),/busy/)
+  advance(1)
+  assert.ok((await p.poll(first)).call===null)
+  const next=await p.poll('dial')
+  assert.ok(next.session!==old.session)
+  await assert.rejects(p.signal(old,'phone',answer),/rejected/)
+  const current=(await p.poll('register')).call
+  assert.ok(current.session===next.session && current.packet===null)
+  assert.ok((await p.poll('lookup')).call.packet===null)
+ })
+}
 test('busy, expiry, revocation, re-pair and offline remove pending data',async t=>{
  const {server,pair,advance}=await setup(t),p=pair(),q=pair(other)
  await p.poll('register')
