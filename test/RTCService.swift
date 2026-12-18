@@ -1,17 +1,10 @@
 import Foundation
 import CryptoKit
 
-// In-process phone and Mac own separate signing keys. The child only gets
-// public keys over a pipe. The descriptions themselves travel over HTTP.
-final class RTCService {
+// Only a synthetic Mac public key enters the server over the bootstrap pipe.
+final class EnrollmentService {
     enum Failure: Error { case invalid }
-    typealias Key = P256.Signing.PrivateKey
-    let mac: Key, phone: Key
     private let server = Process(), input = Pipe(), output = Pipe()
-    private var host: RendezvousFlow?
-    private var caller: RendezvousFlow?
-    private var call: RendezvousCall?
-    init(_ mac:Key, _ phone:Key) { self.mac = mac; self.phone = phone }
     deinit { stop() }
     @discardableResult
     func stop() -> Bool {
@@ -23,13 +16,13 @@ final class RTCService {
         return server.terminationStatus == 0
     }
     private var stopped = false
-    @MainActor func start() async throws -> (String,UInt64) {
+    @MainActor func start(mac:DeviceKeyPublic) throws -> URL {
         server.executableURL = URL(fileURLWithPath:"/usr/bin/env")
-        server.arguments = ["node","test/rtc-service.js"]
+        server.arguments = ["node","test/rtc-service.js","--enroll"]
         server.standardInput = input
         server.standardOutput = output
         try server.run()
-        try input.fileHandleForWriting.write(contentsOf:mac.publicKey.x963Representation + phone.publicKey.x963Representation)
+        try input.fileHandleForWriting.write(contentsOf:mac.x963)
         let pipe = output.fileHandleForReading
         var data = Data()
         while data.count < 160 {
@@ -37,20 +30,48 @@ final class RTCService {
             if byte == 10 { break }
             data.append(byte)
         }
-        let parts = String(decoding:data,as:UTF8.self).split(separator:" ")
-        guard parts.count == 2, let endpoint = URL(string:String(parts[0])),
-              endpoint.scheme == "http", endpoint.host == "127.0.0.1" else { throw Failure.invalid }
-        let route = String(parts[1])
-        func flow(_ role:PresenceRole, _ key:Key, _ remote:Key) throws -> RendezvousFlow {
+        guard let url = URL(string:String(decoding:data,as:UTF8.self)),
+              let port = url.port.flatMap(UInt16.init(exactly:)), url.scheme == "http",
+              RendezvousClient.isValidEndpoint(url,testLoopbackPort:port) else { throw Failure.invalid }
+        return url
+    }
+}
+
+final class RTCService {
+    enum Failure: Error { case invalid }
+    typealias Key = P256.Signing.PrivateKey
+    let mac: Key, phone: Key
+    private let service = EnrollmentService()
+    private var host: RendezvousFlow?
+    private var caller: RendezvousFlow?
+    private var call: RendezvousCall?
+    init(_ mac:Key, _ phone:Key) { self.mac = mac; self.phone = phone }
+    func stop() -> Bool { service.stop() }
+    @MainActor func start() async throws -> (String,UInt64) {
+        let endpoint = try service.start(mac:DeviceKeyPublic(x963:mac.publicKey.x963Representation)!)
+        func side(_ role:PresenceRole, _ key:Key, _ remote:Key) throws -> RendezvousClientCheck.Side {
             guard let peer = DeviceKeyPublic(x963:remote.publicKey.x963Representation) else { throw Failure.invalid }
-            let side = try RendezvousClientCheck.makeSide(role:role,key:key,peerID:"remote",peerKey:peer,
+            return try RendezvousClientCheck.makeSide(role:role,key:key,peerID:"remote",peerKey:peer,
                 pairedAtMs:Int64(Date().timeIntervalSince1970*1000)-60000)
-            let client = try RendezvousClient(endpoint:endpoint,routeID:route,signer:side.signer,
-                target:side.target,nowMs:{ Int64(Date().timeIntervalSince1970*1000) },
-                testLoopbackPort:UInt16(endpoint.port!))
-            return RendezvousFlow(client)
         }
-        let host = try flow(.mac,mac,phone), caller = try flow(.phone,phone,mac)
+        let a = try side(.mac,mac,phone), b = try side(.phone,phone,mac)
+        let clock: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970*1000) }
+        func enroll(_ peer:RendezvousClientCheck.Side) throws -> EnrollmentClient {
+            try EnrollmentClient(endpoint:endpoint,signer:peer.signer,target:peer.target,
+                                 nowMs:clock,testLoopbackPort:UInt16(endpoint.port!))
+        }
+        let owner = try enroll(a), mobile = try enroll(b)
+        let ticket = try await owner.challenge()
+        guard try await mobile.agree(ticket) == false,
+              try await mobile.poll(ticket) == .pending,
+              try await owner.agree(ticket),
+              case .route(let first) = try await owner.poll(ticket),
+              case .route(let second) = try await mobile.poll(ticket), first == second else { throw Failure.invalid }
+        func flow(_ peer:RendezvousClientCheck.Side, _ route:String) throws -> RendezvousFlow {
+            try RendezvousFlow(RendezvousClient(endpoint:endpoint,routeID:route,signer:peer.signer,
+                target:peer.target,nowMs:clock,testLoopbackPort:UInt16(endpoint.port!)))
+        }
+        let host = try flow(a,first), caller = try flow(b,second)
         self.host = host
         self.caller = caller
         guard try await host.poll() == .available else { throw Failure.invalid }

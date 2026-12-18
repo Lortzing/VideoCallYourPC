@@ -5,8 +5,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 
-// Only bootstrap keys, the test server location and synchronization bytes
-// travel through the pipe. Neither SDP nor the dial id can use this path.
+// Only bootstrap keys, the enrollment challenge, test server location and synchronization bytes
+// travel through the pipe. Neither the route, SDP nor the dial id can use this path.
 public final class LiveDial {
     private static void ready() throws IOException { System.out.write(1); System.out.flush(); }
     private static void waitPeer() throws IOException { if (System.in.read() != 1) throw new IOException(); }
@@ -33,7 +33,17 @@ public final class LiveDial {
         TrustedPeers.Peer record = peers.pair(mac,"Mac",pairedAt);
         Presence.Target target = Presence.target(key,phone.x963(),peers,record.fingerprintHex(),raw,pairedAt);
         RendezvousClient.Endpoint endpoint = RendezvousClient.endpoint(in.readUTF(),true);
-        String route = in.readUTF();
+        String session = in.readUTF();
+        long expiresAt = Long.parseLong(in.readUTF());
+        RendezvousClient.Enrollment enrollment = RendezvousClient.enrollment(endpoint,
+            RendezvousClient.presenceEnrollmentSigner(key,peers,target,Presence.SYSTEM_CLOCK), Presence.SYSTEM_CLOCK);
+        RendezvousClient.Enrollment.Result accepted = enrollment.agree(session,expiresAt);
+        if (accepted.state() != RendezvousClient.Enrollment.State.AGREED || !accepted.complete()) throw new IOException();
+        RendezvousClient.Enrollment.Result enrolled = enrollment.poll(session,expiresAt);
+        if (enrolled.state() != RendezvousClient.Enrollment.State.ROUTE) throw new IOException();
+        String route = enrolled.route();
+        ready();
+        waitPeer();
         for (int round = 0; round < 2; ++round) {
             RendezvousDial dial = new RendezvousDial(endpoint,route,key,peers,target,Presence.SYSTEM_CLOCK);
             if (dial.dial() != RendezvousClient.Kind.DIALED) throw new IOException();

@@ -20,6 +20,11 @@ import java.util.Map;
 // submit 投递调用方已用 SignedDescription 签好的本端描述，核对 accepted。
 // 服务端是 direct/rendezvous.js 的 /v1：请求体和响应体与它逐字段对应。
 //
+// 路由登记走另一个入口 {@link Enrollment}：它不需要已分配的路由标识，session 和 expiresAt
+// 由调用方从配对通道取得，agree 和 poll 各发一次 {op, packet} 请求。客户端只签
+// vcdirect-enroll/1/agree 和 vcdirect-enroll/1/poll 两种精确字节，签名仍由绑定到可信目标的
+// Presence 完成；登记信封与在线登记、描述使用同一个 vcdirect/1 信封格式。
+//
 // 结果是一个 Outcome，区分在线、离线、忙线、失败、待接来电、拨号结果和已接受。
 // 操作不抛异常：传输、格式、期限、身份和拒绝都落在 Outcome 里，错误只有固定种类。
 //
@@ -56,6 +61,9 @@ public final class RendezvousClient {
     private static final String ACTION_CHALLENGE = "challenge";
     private static final String ACTION_PRESENCE = "presence";
     private static final String ACTION_SIGNAL = "signal";
+    /** 路由登记的两个操作名：请求体只有 op 和信封，没有路由标识。 */
+    private static final String OP_ENROLL_AGREE = "enroll-agree";
+    private static final String OP_ENROLL_POLL = "enroll-poll";
     private static final String ERROR_OFFLINE = "offline";
     private static final String ERROR_BUSY = "busy";
     private static final String ERROR_TOO_MANY_CHALLENGES = "too-many-challenges";
@@ -91,7 +99,7 @@ public final class RendezvousClient {
         OVERSIZED,
         /** 响应体不是本协议的 JSON：结构、字段、类型或取值不符。 */
         MALFORMED,
-        /** 挑战的角色、操作或期限范围与本次操作不符。 */
+        /** 挑战的格式、角色、操作或期限范围与本次操作不符。 */
         CHALLENGE,
         /** 挑战或通话的期限已经过去。 */
         EXPIRED,
@@ -110,6 +118,16 @@ public final class RendezvousClient {
      */
     public interface Signer {
         Presence.Envelope sign(Presence.Operation operation, String session, long expiresAt)
+            throws PresenceException;
+    }
+
+    /**
+     * 带绑定信息的登记签名器：只签 agree 和 poll 两种动作，签名时重新核对可信记录、写入代数
+     * 和本机密钥。调用方用 {@link #presenceEnrollmentSigner} 把已固定的目标（Presence.Target）
+     * 连同本机密钥、可信记录和时钟包成一个签名器注入。接口不接受任意字节。
+     */
+    public interface EnrollmentSigner {
+        Presence.Envelope sign(Presence.EnrollAction action, String session, long expiresAt)
             throws PresenceException;
     }
 
@@ -231,6 +249,168 @@ public final class RendezvousClient {
         }
     }
 
+    /**
+     * 无需已分配路由的登记入口。session 和 expiresAt 由调用方从配对通道取得，
+     * 每次 agree 或 poll 只发一个请求：{"op":"enroll-agree" 或 "enroll-poll","packet":信封}。
+     * 与 {@link RendezvousClient} 共用同一套端点限制、响应上限、超时和错误脱敏。
+     */
+    public static final class Enrollment {
+        /** 登记结果种类。 */
+        public enum State {
+            /** 本端的同意已被 /v1 接受；是否双方都已同意见 {@link Result#complete()}。 */
+            AGREED,
+            /** 本端已同意，Mac 还没有；轮询结果。 */
+            PENDING,
+            /** 登记完成，/v1 分配了路由标识。 */
+            ROUTE,
+            /** 没有拿到可用结果，原因见 {@link Result#reason()}。 */
+            FAILED
+        }
+
+        /** 一次登记操作的结果。 */
+        public static final class Result {
+            private final State state;
+            private final boolean complete;
+            private final String route;
+            private final Reason reason;
+            private final PresenceError presenceError;
+
+            private Result(State state, boolean complete, String route, Reason reason,
+                           PresenceError presenceError) {
+                this.state = state;
+                this.complete = complete;
+                this.route = route;
+                this.reason = reason;
+                this.presenceError = presenceError;
+            }
+
+            public State state() {
+                return state;
+            }
+
+            /** 仅 AGREED：Mac 是否也已同意本轮。 */
+            public boolean complete() {
+                return complete;
+            }
+
+            /** 仅 ROUTE：/v1 分配给本机的路由标识，64 位小写十六进制。 */
+            public String route() {
+                return route;
+            }
+
+            public Reason reason() {
+                return reason;
+            }
+
+            /** 签名被拒时 Presence 给出的固定种类；其余情况为 null。 */
+            public PresenceError presenceError() {
+                return presenceError;
+            }
+
+            public boolean isFailed() {
+                return state == State.FAILED;
+            }
+
+            @Override
+            public String toString() {
+                StringBuilder text = new StringBuilder("Enrollment.Result[").append(state);
+                if (state == State.AGREED) text.append(", complete=").append(complete);
+                if (reason != Reason.NONE) text.append(", ").append(reason);
+                if (presenceError != null) text.append(", ").append(presenceError);
+                return text.append(']').toString();
+            }
+        }
+
+        private final Endpoint endpoint;
+        private final EnrollmentSigner signer;
+        private final Presence.Clock clock;
+        private final int connectTimeoutMs;
+        private final int readTimeoutMs;
+
+        private Enrollment(Endpoint endpoint, EnrollmentSigner signer, Presence.Clock clock,
+                           int connectTimeoutMs, int readTimeoutMs) {
+            this.endpoint = endpoint;
+            this.signer = signer;
+            this.clock = clock;
+            this.connectTimeoutMs = connectTimeoutMs;
+            this.readTimeoutMs = readTimeoutMs;
+        }
+
+        /**
+         * 对本轮挑战签 vcdirect-enroll/1/agree 并投递。
+         * 结果是 AGREED（带 complete）、或 FAILED。
+         */
+        public Result agree(String session, long expiresAt) {
+            return enroll(Presence.EnrollAction.AGREE, session, expiresAt);
+        }
+
+        /**
+         * 对本轮挑战签 vcdirect-enroll/1/poll 并投递。
+         * 结果是 PENDING、ROUTE（带路由标识）、或 FAILED。
+         */
+        public Result poll(String session, long expiresAt) {
+            return enroll(Presence.EnrollAction.POLL, session, expiresAt);
+        }
+
+        private Result enroll(Presence.EnrollAction action, String session, long expiresAt) {
+            // 挑战来自配对通道：先核对格式和期限，再去签名。
+            if (!RendezvousWire.isId(session)) return failed(Reason.CHALLENGE, null);
+            long now = clock.nowMs();
+            if (now < 0) return failed(Reason.IDENTITY, PresenceError.CLOCK);
+            if (expiresAt <= now) return failed(Reason.EXPIRED, null);
+            if (expiresAt - now > Presence.ENROLL_TTL_MS) return failed(Reason.CHALLENGE, null);
+            Presence.Envelope envelope;
+            try {
+                envelope = signer.sign(action, session, expiresAt);
+            } catch (PresenceException error) {
+                return error.kind() == PresenceError.EXPIRED ? failed(Reason.EXPIRED, null)
+                    : failed(Reason.IDENTITY, error.kind());
+            }
+            if (!isSigned(envelope, action, session, expiresAt)) return failed(Reason.IDENTITY, null);
+
+            String body = RendezvousWire.enrollRequest(
+                action == Presence.EnrollAction.AGREE ? OP_ENROLL_AGREE : OP_ENROLL_POLL,
+                envelope.protocol(), envelope.role(), envelope.session(), envelope.expiresAt(),
+                envelope.signature(), envelope.message());
+            Reply reply = post(endpoint, connectTimeoutMs, readTimeoutMs, body);
+            if (reply.failure != null) return failed(reply.failure, reply.presenceError);
+            if (reply.status == 400) {
+                String error = errorCode(reply.body);
+                return failed(error == null ? Reason.MALFORMED : refusal(error), null);
+            }
+            if (reply.status != 200) return failed(Reason.STATUS, null);
+            try {
+                Map<String, Object> root = RendezvousWire.parseObject(reply.body);
+                if (action == Presence.EnrollAction.AGREE) {
+                    RendezvousWire.fields(root, "agreed", "complete");
+                    if (!RendezvousWire.bool(root, "agreed")) return failed(Reason.MALFORMED, null);
+                    return new Result(State.AGREED, RendezvousWire.bool(root, "complete"), null, Reason.NONE,
+                        null);
+                }
+                if (root.containsKey("pending")) {
+                    RendezvousWire.fields(root, "pending");
+                    if (!RendezvousWire.bool(root, "pending")) return failed(Reason.MALFORMED, null);
+                    return new Result(State.PENDING, false, null, Reason.NONE, null);
+                }
+                RendezvousWire.fields(root, "route");
+                String route = RendezvousWire.string(root, "route");
+                if (!RendezvousWire.isId(route)) return failed(Reason.MALFORMED, null);
+                return new Result(State.ROUTE, false, route, Reason.NONE, null);
+            } catch (RendezvousWire.WireException error) {
+                return failed(Reason.MALFORMED, null);
+            }
+        }
+
+        private static Result failed(Reason reason, PresenceError presenceError) {
+            return new Result(State.FAILED, false, null, reason, presenceError);
+        }
+
+        @Override
+        public String toString() {
+            return "Enrollment[" + (endpoint.loopbackHttp ? "loopback-http" : "https") + "]";
+        }
+    }
+
     /** 已校验的端点。只有 https，或测试显式开启的精确 http://127.0.0.1:端口/v1。 */
     public static final class Endpoint {
         private final URL url;
@@ -269,13 +449,16 @@ public final class RendezvousClient {
         }
     }
 
+    /** 一次 HTTP 应答；传输层失败时只带固定原因。 */
     private static final class Reply {
-        final Outcome failure;
+        final Reason failure;
+        final PresenceError presenceError;
         final int status;
         final byte[] body;
 
-        Reply(Outcome failure, int status, byte[] body) {
+        Reply(Reason failure, PresenceError presenceError, int status, byte[] body) {
             this.failure = failure;
+            this.presenceError = presenceError;
             this.status = status;
             this.body = body;
         }
@@ -358,6 +541,36 @@ public final class RendezvousClient {
         };
     }
 
+    /** 路由登记入口，使用默认超时。 */
+    public static Enrollment enrollment(Endpoint endpoint, EnrollmentSigner signer, Presence.Clock clock) {
+        return enrollment(endpoint, signer, clock, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS);
+    }
+
+    /** 路由登记入口；超时可在 [MIN_TIMEOUT_MS, MAX_TIMEOUT_MS] 内调整。 */
+    public static Enrollment enrollment(Endpoint endpoint, EnrollmentSigner signer, Presence.Clock clock,
+                                        int connectTimeoutMs, int readTimeoutMs) {
+        if (endpoint == null || signer == null || clock == null) throw invalid("configuration");
+        if (connectTimeoutMs < MIN_TIMEOUT_MS || connectTimeoutMs > MAX_TIMEOUT_MS
+            || readTimeoutMs < MIN_TIMEOUT_MS || readTimeoutMs > MAX_TIMEOUT_MS) {
+            throw invalid("timeout");
+        }
+        return new Enrollment(endpoint, signer, clock, connectTimeoutMs, readTimeoutMs);
+    }
+
+    /** 把已固定的目标、本机密钥、可信记录和时钟包成登记签名器。 */
+    public static EnrollmentSigner presenceEnrollmentSigner(final DeviceKey localKey, final TrustedPeers peers,
+                                                            final Presence.Target target,
+                                                            final Presence.Clock clock) {
+        if (localKey == null || peers == null || target == null || clock == null) throw invalid("signer");
+        return new EnrollmentSigner() {
+            @Override
+            public Presence.Envelope sign(Presence.EnrollAction action, String session, long expiresAt)
+                throws PresenceException {
+                return Presence.signEnrollment(localKey, peers, target, action, session, expiresAt, clock);
+            }
+        };
+    }
+
     // MARK: - 操作
 
     /**
@@ -383,8 +596,8 @@ public final class RendezvousClient {
         }
         String body = RendezvousWire.packetRequest(routeId, ACTION_SIGNAL, PROTOCOL, ROLE, call.session(),
             call.expiresAt(), signature, signedMessage);
-        Reply reply = post(body);
-        if (reply.failure != null) return reply.failure;
+        Reply reply = post(endpoint, connectTimeoutMs, readTimeoutMs, body);
+        if (reply.failure != null) return failed(reply.failure, reply.presenceError);
         if (reply.status == 400) return refused(reply.body);
         if (reply.status != 200) return failed(Reason.STATUS, null);
         try {
@@ -412,8 +625,8 @@ public final class RendezvousClient {
         String body = RendezvousWire.packetRequest(routeId, ACTION_PRESENCE, envelope.protocol(),
             envelope.role(), envelope.session(), envelope.expiresAt(), envelope.signature(),
             envelope.message());
-        Reply reply = post(body);
-        if (reply.failure != null) return reply.failure;
+        Reply reply = post(endpoint, connectTimeoutMs, readTimeoutMs, body);
+        if (reply.failure != null) return failed(reply.failure, reply.presenceError);
         if (reply.status == 400) {
             String error = errorCode(reply.body);
             if (error == null) return failed(Reason.MALFORMED, null);
@@ -435,8 +648,9 @@ public final class RendezvousClient {
     // MARK: - 挑战
 
     private Challenge challenge(Presence.Operation operation) {
-        Reply reply = post(RendezvousWire.challengeRequest(routeId, operation.wire()));
-        if (reply.failure != null) return Challenge.failed(reply.failure.reason, reply.failure.presenceError);
+        Reply reply = post(endpoint, connectTimeoutMs, readTimeoutMs,
+            RendezvousWire.challengeRequest(routeId, operation.wire()));
+        if (reply.failure != null) return Challenge.failed(reply.failure, reply.presenceError);
         if (reply.status == 400) {
             String error = errorCode(reply.body);
             return Challenge.failed(error == null ? Reason.MALFORMED : refusal(error), null);
@@ -470,10 +684,21 @@ public final class RendezvousClient {
 
     private static boolean isSigned(Presence.Envelope envelope, Presence.Operation operation,
                                     Challenge challenge) {
+        return isEnvelope(envelope, challenge.session, challenge.expiresAt,
+            Presence.message(operation));
+    }
+
+    private static boolean isSigned(Presence.Envelope envelope, Presence.EnrollAction action, String session,
+                                    long expiresAt) {
+        return isEnvelope(envelope, session, expiresAt, Presence.enrollMessage(action));
+    }
+
+    /** 信封必须与本次要投的会话、期限和精确 message 一致，签名尺寸在界内。 */
+    private static boolean isEnvelope(Presence.Envelope envelope, String session, long expiresAt,
+                                      byte[] message) {
         return envelope != null && PROTOCOL.equals(envelope.protocol()) && ROLE.equals(envelope.role())
-            && challenge.session.equals(envelope.session()) && challenge.expiresAt == envelope.expiresAt()
-            && Arrays.equals(envelope.message(), Presence.message(operation))
-            && isSignature(envelope.signature());
+            && session.equals(envelope.session()) && expiresAt == envelope.expiresAt()
+            && Arrays.equals(envelope.message(), message) && isSignature(envelope.signature());
     }
 
     // MARK: - 响应
@@ -567,7 +792,7 @@ public final class RendezvousClient {
 
     // MARK: - HTTP
 
-    private Reply post(String body) {
+    private static Reply post(Endpoint endpoint, int connectTimeoutMs, int readTimeoutMs, String body) {
         HttpURLConnection connection = null;
         try {
             // 明文回环只用于本机测试，固定直连；HTTPS 沿用系统默认的代理与信任。
@@ -590,17 +815,17 @@ public final class RendezvousClient {
                 output.close();
             }
             int status = connection.getResponseCode();
-            if (status != 200 && status != 400) return new Reply(failed(Reason.STATUS, null), status, null);
+            if (status != 200 && status != 400) return new Reply(Reason.STATUS, null, status, null);
             if (!isJson(connection.getHeaderField("Content-Type"))) {
-                return new Reply(failed(Reason.MALFORMED, null), status, null);
+                return new Reply(Reason.MALFORMED, null, status, null);
             }
             byte[] response = readBounded(status >= 400 ? connection.getErrorStream()
                 : connection.getInputStream());
-            if (response == null) return new Reply(failed(Reason.OVERSIZED, null), status, null);
-            return new Reply(null, status, response);
+            if (response == null) return new Reply(Reason.OVERSIZED, null, status, null);
+            return new Reply(null, null, status, response);
         } catch (IOException | RuntimeException error) {
             // 不带出任何异常文本：其中可能含有地址、证书或响应内容。
-            return new Reply(failed(Reason.TRANSPORT, null), 0, null);
+            return new Reply(Reason.TRANSPORT, null, 0, null);
         } finally {
             if (connection != null) connection.disconnect();
         }

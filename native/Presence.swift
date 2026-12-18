@@ -270,3 +270,95 @@ public struct PresenceSigner: Sendable {
         error == .notFound ? .localKeyMissing : .localKeyUnavailable
     }
 }
+
+// MARK: - 已配对路由登记
+
+/// 登记域的规则（direct/enrollment.js）。信封与 presence 相同，消息只可能是下面两个精确的 ASCII 字节串之一，
+/// 所以登记信封不会被当成 presence 或描述，presence 和描述信封也不会被当成登记。
+public enum EnrollmentRules {
+    public static let messagePrefix = "vcdirect-enroll/1/"
+    /// 挑战的最长有效期，毫秒。
+    public static let challengeLifetimeMs: Int64 = 15_000
+
+    public enum Action: String, Sendable, Equatable, CaseIterable {
+        case agree
+        case poll
+    }
+
+    /// 一次登记动作要签的精确字节。调用方没有传入正文的入口。
+    public static func message(for action: Action) -> Data {
+        Data((messagePrefix + action.rawValue).utf8)
+    }
+}
+
+/// 一次登记挑战：服务端签发的 64 个小写十六进制字符和它的到期时间。
+public struct EnrollmentChallenge: Sendable, Equatable {
+    public let session: String
+    public let expiresAtMs: Int64
+
+    public init(session: String, expiresAtMs: Int64) {
+        self.session = session
+        self.expiresAtMs = expiresAtMs
+    }
+}
+
+/// 登记签名结果。六个线字段与 presence 信封相同；其余是调用方核对过的上下文，不参与签名。
+public struct EnrollmentEnvelope: Sendable, Equatable {
+    public let protocolID: String
+    public let role: PresenceRole
+    public let session: String
+    public let expiresAtMs: Int64
+    public let signature: Data
+    public let message: Data
+    public let action: EnrollmentRules.Action
+    public let peerID: String
+    public let peerFingerprint: Data
+    public let pairedAtMs: Int64
+}
+
+extension PresenceSigner {
+    /// 为一次登记动作签名。动作只有 agree 和 poll，消息由本方法生成；两端都可以签这两个动作。
+    /// 挑战格式、时限、本机已有密钥和已选对端（peerID、指纹、pairedAtMs）任何一项核对不过都不签名。
+    public func signEnrollment(action: EnrollmentRules.Action, peerID: String, peerFingerprint: Data,
+                               pairedAtMs: Int64, challenge: EnrollmentChallenge, nowMs: Int64) throws
+        -> EnrollmentEnvelope {
+        guard PresenceRules.isValidSession(challenge.session) else { throw PresenceError.invalidChallenge }
+        guard TrustedPeerRules.isValidTimeMs(nowMs),
+              TrustedPeerRules.isValidTimeMs(challenge.expiresAtMs) else { throw PresenceError.clockAnomaly }
+        guard challenge.expiresAtMs > nowMs else { throw PresenceError.challengeExpired }
+        guard challenge.expiresAtMs - nowMs <= EnrollmentRules.challengeLifetimeMs else {
+            throw PresenceError.clockAnomaly
+        }
+
+        let loaded = try loadLocalKey()
+        let record = try requirePeer(peerID: peerID, fingerprint: peerFingerprint,
+                                     pairedAtMs: pairedAtMs, nowMs: nowMs)
+        guard record.key.fingerprint != loaded.fingerprint else { throw PresenceError.peerKeyChanged }
+
+        let mac = role == .mac ? loaded : record.key
+        let phone = role == .phone ? loaded : record.key
+        let message = EnrollmentRules.message(for: action)
+        let input: Data
+        do {
+            input = try SignalInput.encode(role: role.signalRole, mac: mac, phone: phone,
+                                           session: challenge.session,
+                                           expiresAt: UInt64(challenge.expiresAtMs), message: message)
+        } catch {
+            throw PresenceError.invalidChallenge
+        }
+
+        let signature: Data
+        do {
+            signature = try key.sign(input)
+        } catch let error as DeviceKeyError {
+            throw Self.localKeyError(error)
+        } catch {
+            throw PresenceError.localKeyUnavailable
+        }
+
+        return EnrollmentEnvelope(protocolID: PresenceRules.protocolID, role: role, session: challenge.session,
+                                  expiresAtMs: challenge.expiresAtMs, signature: signature, message: message,
+                                  action: action, peerID: record.peerID,
+                                  peerFingerprint: record.fingerprint, pairedAtMs: record.pairedAtMs)
+    }
+}

@@ -27,6 +27,12 @@ enum RendezvousRules {
     static let presenceAction = "presence"
     static let signalAction = "signal"
     static let packetKey = "packet"
+    /// 登记请求的字段（direct/enrollment.js 的 HTTP 形态）。登记请求没有路由 id。
+    static let opKey = "op"
+    static let phoneKeyField = "phoneKey"
+    static let enrollChallengeOp = "enroll-challenge"
+    static let enrollAgreeOp = "enroll-agree"
+    static let enrollPollOp = "enroll-poll"
     /// 服务端对请求体的上限（direct/rendezvous.js 的 limit）。
     static let maxRequestBytes = 180_224
     /// 响应上限：一份合法快照（131072 字节 message 的 base64 加信封）小于它。
@@ -69,6 +75,7 @@ enum RendezvousError: Error, Equatable, Sendable {
     case callExpired             // 呼叫期限已过
     case callMismatch            // 快照里的呼叫不是调用方等待的那一个
     case notAccepted             // 服务端没有确认 accepted
+    case notAllowed              // 本角色不允许这个操作
     case presence(PresenceError) // 现有签名入口拒绝
 }
 
@@ -91,6 +98,7 @@ extension RendezvousError: CustomStringConvertible {
         case .callExpired: return "call expired"
         case .callMismatch: return "call mismatch"
         case .notAccepted: return "not accepted"
+        case .notAllowed: return "operation not allowed"
         case .presence(let error): return "presence: \(error)"
         }
     }
@@ -151,6 +159,14 @@ enum RendezvousResult: Sendable, Equatable {
     case snapshot(RendezvousCall, RendezvousPeerDescription)
     /// 手机拨号成功。
     case dialed(RendezvousCall)
+}
+
+/// 一次登记轮次的查询结果。
+enum EnrollmentPoll: Sendable, Equatable {
+    /// 对端还没有同意。
+    case pending
+    /// 两端都已同意，路由已分配。
+    case route(String)
 }
 
 // MARK: - 严格 JSON 读取
@@ -525,13 +541,28 @@ struct RendezvousClient: Sendable {
     }
 
     private func post(fields: [(String, String)]) async throws -> RendezvousJSON {
+        try await Self.exchange(endpoint: endpoint, timeoutSeconds: timeoutSeconds, transport: transport,
+                                body: try Self.body(routeID: routeID, fields: fields))
+    }
+
+    /// 同一 endpoint、目标、时间和传输下的登记客户端。
+    func enrollment() -> EnrollmentClient {
+        EnrollmentClient(endpoint: endpoint, signer: signer, target: target, nowMs: nowMs,
+                         timeoutSeconds: timeoutSeconds, transport: transport)
+    }
+
+    // MARK: 纯函数
+
+    /// 发送一次 POST 并核对响应：状态码、内容类型和严格 JSON。登记请求没有路由 id，也走这里。
+    static func exchange(endpoint: URL, timeoutSeconds: TimeInterval, transport: any RendezvousTransport,
+                         body: Data) async throws -> RendezvousJSON {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = timeoutSeconds
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        request.httpBody = try Self.body(routeID: routeID, fields: fields)
+        request.httpBody = body
         let response: RendezvousHTTPResponse
         do {
             response = try await transport.send(request)
@@ -562,8 +593,6 @@ struct RendezvousClient: Sendable {
         return value
     }
 
-    // MARK: 纯函数
-
     static func isValidEndpoint(_ endpoint: URL, testLoopbackPort: UInt16?) -> Bool {
         guard let components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false),
               components.user == nil, components.password == nil,
@@ -593,16 +622,27 @@ struct RendezvousClient: Sendable {
     /// 请求体：{"id":"<路由>", ...}。普通字段的值只含固定字面量、十六进制和 base64，按原样写出，不做 JSON 转义。
     /// packet 字段的值是由 packetJSON 生成的 JSON 对象，原样写出。
     static func body(routeID: String, fields: [(String, String)]) throws -> Data {
-        var text = "{\"id\":\"\(routeID)\""
+        try encode(prefix: "{\"id\":\"\(routeID)\"", fields: fields)
+    }
+
+    /// 登记请求体：{"op":"...", ...}，没有路由 id。
+    static func enrollmentBody(fields: [(String, String)]) throws -> Data {
+        try encode(prefix: "{", fields: fields)
+    }
+
+    private static func encode(prefix: String, fields: [(String, String)]) throws -> Data {
+        var text = prefix
         for (key, value) in fields {
             guard RendezvousRules.isPlainToken(key) else { throw RendezvousError.invalidRequest }
+            // 登记请求体以 "{" 开头，第一个字段前面没有逗号。
+            let separator = text.hasSuffix("{") ? "" : ","
             if key == RendezvousRules.packetKey {
                 guard value.hasPrefix("{"), value.hasSuffix("}"),
                       value.utf8.allSatisfy({ $0 >= 0x20 && $0 != 0x7F }) else { throw RendezvousError.invalidRequest }
-                text += ",\"\(key)\":\(value)"
+                text += "\(separator)\"\(key)\":\(value)"
             } else {
                 guard RendezvousRules.isPlainToken(value) else { throw RendezvousError.invalidRequest }
-                text += ",\"\(key)\":\"\(value)\""
+                text += "\(separator)\"\(key)\":\"\(value)\""
             }
         }
         text += "}"
@@ -686,6 +726,160 @@ struct RendezvousClient: Sendable {
         else { throw RendezvousError.malformedResponse }
         return RendezvousPeerDescription(role: role, session: session, expiresAtMs: expiresAt,
                                          message: message, signature: signature)
+    }
+}
+
+/// 已配对路由登记（direct/enrollment.js 的 HTTP 形态）。
+/// 不依赖已分配的 route：请求体只有 op 和一个字段，没有路由 id；endpoint 规则、传输、超时和响应核对
+/// 与 RendezvousClient 相同。签名只用 PresenceSigner.signEnrollment，消息只有 agree 和 poll 两个固定值。
+struct EnrollmentClient: Sendable {
+    let endpoint: URL
+    let signer: PresenceSigner
+    let target: RendezvousTarget
+    private let nowMs: @Sendable () -> Int64
+    private let timeoutSeconds: TimeInterval
+    private let transport: any RendezvousTransport
+
+    /// - Parameters:
+    ///   - endpoint: 必须是 https://<host>/v1；只有同时给出 testLoopbackPort 时，
+    ///     恰好 http://127.0.0.1:<testLoopbackPort>/v1 才放行。
+    ///   - signer: 现有 PresenceSigner，角色决定签名密钥；每次签名都在可信记录里重新核对目标。
+    ///   - target: 已配对目标。
+    ///   - nowMs: 注入的当前时间，毫秒。
+    ///   - timeoutSeconds: 单次请求和整个响应的上限，1 到 30 秒。
+    ///   - testLoopbackPort: 仅测试用的回环端口；不给则不接受任何 HTTP。
+    ///   - transport: 仅测试用的传输替身；不给则用 URLSession。
+    init(endpoint: URL, signer: PresenceSigner, target: RendezvousTarget,
+         nowMs: @escaping @Sendable () -> Int64,
+         timeoutSeconds: TimeInterval = RendezvousRules.defaultTimeoutSeconds,
+         testLoopbackPort: UInt16? = nil,
+         transport: (any RendezvousTransport)? = nil) throws {
+        guard RendezvousClient.isValidEndpoint(endpoint, testLoopbackPort: testLoopbackPort),
+              TrustedPeerRules.isValidPeerID(target.peerID),
+              target.peerFingerprint.count == DeviceKeyPublic.fingerprintLength,
+              TrustedPeerRules.isValidTimeMs(target.pairedAtMs),
+              timeoutSeconds.isFinite,
+              (RendezvousRules.minTimeoutSeconds...RendezvousRules.maxTimeoutSeconds).contains(timeoutSeconds)
+        else { throw RendezvousError.invalidConfiguration }
+        self.endpoint = endpoint
+        self.signer = signer
+        self.target = target
+        self.nowMs = nowMs
+        self.timeoutSeconds = timeoutSeconds
+        self.transport = transport ?? URLSessionRendezvousTransport(timeoutSeconds: timeoutSeconds,
+                                                                   maxResponseBytes: RendezvousRules.maxResponseBytes)
+    }
+
+    init(endpoint: URL, signer: PresenceSigner, target: RendezvousTarget,
+         nowMs: @escaping @Sendable () -> Int64, timeoutSeconds: TimeInterval,
+         transport: any RendezvousTransport) {
+        self.endpoint = endpoint
+        self.signer = signer
+        self.target = target
+        self.nowMs = nowMs
+        self.timeoutSeconds = timeoutSeconds
+        self.transport = transport
+    }
+
+    /// 只由 Mac 调用：为可信记录里已固定的这台手机申请一次登记挑战。
+    /// 请求体严格是 {"op":"enroll-challenge","phoneKey":"<标准 base64>"}；挑战由调用方通过配对通道交给手机。
+    func challenge() async throws -> EnrollmentChallenge {
+        guard signer.role == .mac else { throw RendezvousError.notAllowed }
+        let pair = try checkedPair()
+        let response = try await exchange(fields: [
+            (RendezvousRules.opKey, RendezvousRules.enrollChallengeOp),
+            (RendezvousRules.phoneKeyField, pair.phone.x963.base64EncodedString()),
+        ])
+        guard case .object(let fields) = response, fields.count == 2,
+              case .string(let session)? = fields["session"], PresenceRules.isValidSession(session),
+              case .integer(let expiresAt)? = fields["expiresAt"], TrustedPeerRules.isValidTimeMs(expiresAt)
+        else { throw RendezvousError.malformedResponse }
+        let challenge = EnrollmentChallenge(session: session, expiresAtMs: expiresAt)
+        return try live(challenge)
+    }
+
+    /// 两端：签署并提交本端对这一轮的同意。返回 true 表示对端也已同意，路由已分配。
+    func agree(_ challenge: EnrollmentChallenge) async throws -> Bool {
+        let envelope = try sign(.agree, challenge)
+        let response = try await exchange(fields: [
+            (RendezvousRules.opKey, RendezvousRules.enrollAgreeOp),
+            (RendezvousRules.packetKey, RendezvousClient.packetJSON(protocolID: envelope.protocolID, role: envelope.role,
+                                       session: envelope.session, expiresAtMs: envelope.expiresAtMs,
+                                       message: envelope.message, signature: envelope.signature)),
+        ])
+        guard case .object(let fields) = response, fields.count == 2,
+              case .boolean(true)? = fields["agreed"], case .boolean(let complete)? = fields["complete"]
+        else { throw RendezvousError.malformedResponse }
+        return complete
+    }
+
+    /// 两端：签署并查询这一轮的结果。
+    func poll(_ challenge: EnrollmentChallenge) async throws -> EnrollmentPoll {
+        let envelope = try sign(.poll, challenge)
+        let response = try await exchange(fields: [
+            (RendezvousRules.opKey, RendezvousRules.enrollPollOp),
+            (RendezvousRules.packetKey, RendezvousClient.packetJSON(protocolID: envelope.protocolID, role: envelope.role,
+                                       session: envelope.session, expiresAtMs: envelope.expiresAtMs,
+                                       message: envelope.message, signature: envelope.signature)),
+        ])
+        guard case .object(let fields) = response, fields.count == 1 else {
+            throw RendezvousError.malformedResponse
+        }
+        switch fields["route"] {
+        case .none:
+            guard case .boolean(true)? = fields["pending"] else { throw RendezvousError.malformedResponse }
+            return .pending
+        case .string(let route)?:
+            guard PresenceRules.isValidSession(route) else { throw RendezvousError.malformedResponse }
+            return .route(route)
+        default:
+            throw RendezvousError.malformedResponse
+        }
+    }
+
+    // MARK: 内部
+
+    private func clock() throws -> Int64 {
+        let now = nowMs()
+        guard TrustedPeerRules.isValidTimeMs(now) else { throw RendezvousError.clockAnomaly }
+        return now
+    }
+
+    /// 可信记录里重新核对已选对端：未撤销、指纹一致、pairedAtMs 一致。返回核对过的两把公钥和本机密钥。
+    private func checkedPair() throws -> (mac: DeviceKeyPublic, phone: DeviceKeyPublic, key: DeviceKey) {
+        do {
+            return try signer.checkedPair(peerID: target.peerID, fingerprint: target.peerFingerprint,
+                                          pairedAtMs: target.pairedAtMs, nowMs: clock())
+        } catch let error as PresenceError {
+            throw RendezvousError.presence(error)
+        }
+    }
+
+    /// 挑战格式和时限：最长 15000 毫秒，且此刻尚未到期。
+    private func live(_ challenge: EnrollmentChallenge) throws -> EnrollmentChallenge {
+        guard PresenceRules.isValidSession(challenge.session) else { throw RendezvousError.invalidRequest }
+        let now = try clock()
+        guard challenge.expiresAtMs > now else { throw RendezvousError.challengeExpired }
+        guard challenge.expiresAtMs - now <= EnrollmentRules.challengeLifetimeMs else {
+            throw RendezvousError.clockAnomaly
+        }
+        return challenge
+    }
+
+    private func sign(_ action: EnrollmentRules.Action, _ challenge: EnrollmentChallenge) throws -> EnrollmentEnvelope {
+        let challenge = try live(challenge)
+        do {
+            return try signer.signEnrollment(action: action, peerID: target.peerID,
+                                             peerFingerprint: target.peerFingerprint,
+                                             pairedAtMs: target.pairedAtMs, challenge: challenge, nowMs: clock())
+        } catch let error as PresenceError {
+            throw RendezvousError.presence(error)
+        }
+    }
+
+    private func exchange(fields: [(String, String)]) async throws -> RendezvousJSON {
+        try await RendezvousClient.exchange(endpoint: endpoint, timeoutSeconds: timeoutSeconds, transport: transport,
+                                            body: try RendezvousClient.enrollmentBody(fields: fields))
     }
 }
 

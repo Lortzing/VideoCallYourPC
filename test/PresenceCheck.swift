@@ -270,6 +270,7 @@ struct PresenceCheck {
         run("local key checks") { try localKeyChecks() }
         run("store failures") { try storeFailures() }
         run("file backed store") { try fileBacked() }
+        run("route enrollment") { try enrollmentChecks() }
 
         print("Presence checks: \(tally.passed) passed, \(tally.failed) failed")
         if tally.failed > 0 { exit(1) }
@@ -698,5 +699,162 @@ struct PresenceCheck {
         check(backend.generateCount == 1, "file: no key created")
         check(!FileManager.default.fileExists(atPath: root.appendingPathComponent("presence").path),
               "file: nothing written outside the store directory")
+    }
+    // MARK: 已配对路由登记
+
+    static func enrollmentChecks() throws {
+        check(EnrollmentRules.messagePrefix == "vcdirect-enroll/1/", "enroll: domain")
+        check(EnrollmentRules.challengeLifetimeMs == 15_000, "enroll: challenge lifetime")
+        check(EnrollmentRules.message(for: .agree) == Data("vcdirect-enroll/1/agree".utf8), "enroll: agree bytes")
+        check(EnrollmentRules.message(for: .poll) == Data("vcdirect-enroll/1/poll".utf8), "enroll: poll bytes")
+        check(EnrollmentRules.Action.allCases == [.agree, .poll], "enroll: actions")
+        for action in EnrollmentRules.Action.allCases {
+            for operation in PresenceOperation.allCases {
+                check(EnrollmentRules.message(for: action) != PresenceRules.message(for: operation),
+                      "enroll: \(action) differs from presence \(operation)")
+            }
+        }
+
+        let (mac, phone) = try fixture()
+        func ticket(offsetMs: Int64 = EnrollmentRules.challengeLifetimeMs,
+                    session: String? = nil) -> EnrollmentChallenge {
+            EnrollmentChallenge(session: session ?? hexSession(), expiresAtMs: now + offsetMs)
+        }
+        @discardableResult
+        func enroll(_ side: Side, _ action: EnrollmentRules.Action, peerID: String? = nil, fingerprint: Data? = nil,
+                    pairedAtMs: Int64? = nil, challenge: EnrollmentChallenge? = nil,
+                    nowMs: Int64 = now) throws -> EnrollmentEnvelope {
+            try side.signer.signEnrollment(action: action, peerID: peerID ?? side.peerID,
+                                           peerFingerprint: fingerprint ?? side.peerKey.fingerprint,
+                                           pairedAtMs: pairedAtMs ?? side.pairedAtMs,
+                                           challenge: challenge ?? ticket(), nowMs: nowMs)
+        }
+        func verifies(_ envelope: EnrollmentEnvelope, mac macKey: DeviceKeyPublic, phone phoneKey: DeviceKeyPublic,
+                      role: PresenceRole? = nil, session: String? = nil, expiresAtMs: Int64? = nil,
+                      message: Data? = nil) -> Bool {
+            let role = role ?? envelope.role
+            guard let input = try? SignalInput.encode(role: role.signalRole, mac: macKey, phone: phoneKey,
+                                                      session: session ?? envelope.session,
+                                                      expiresAt: UInt64(expiresAtMs ?? envelope.expiresAtMs),
+                                                      message: message ?? envelope.message) else {
+                return false
+            }
+            return (role == .mac ? macKey : phoneKey).verify(envelope.signature, for: input)
+        }
+
+        // 两端都可以签 agree 和 poll；签名覆盖双方公钥、挑战、期限和精确消息。
+        for (side, other) in [(mac, phone), (phone, mac)] {
+            for action in EnrollmentRules.Action.allCases {
+                let session = hexSession()
+                let issued = ticket(session: session)
+                let name = "\(side.role) enroll \(action)"
+                guard let envelope = ok("\(name): sign", { try enroll(side, action, challenge: issued) }) else {
+                    continue
+                }
+                check(envelope.protocolID == "vcdirect/1", "\(name): protocol")
+                check(envelope.role == side.role && envelope.action == action, "\(name): role and action")
+                check(envelope.session == session && envelope.expiresAtMs == now + 15_000, "\(name): challenge bound")
+                check(envelope.message == EnrollmentRules.message(for: action), "\(name): exact message")
+                check(envelope.peerID == side.peerID && envelope.peerFingerprint == side.peerKey.fingerprint
+                        && envelope.pairedAtMs == side.pairedAtMs, "\(name): context")
+                check((8...72).contains(envelope.signature.count), "\(name): signature size")
+                check(verifies(envelope, mac: mac.key, phone: phone.key), "\(name): signature verifies")
+                check(!verifies(envelope, mac: mac.key, phone: phone.key, role: other.role),
+                      "\(name): other role does not verify")
+                check(!verifies(envelope, mac: mac.key, phone: phone.key, session: hexSession()),
+                      "\(name): other session does not verify")
+                check(!verifies(envelope, mac: mac.key, phone: phone.key, expiresAtMs: envelope.expiresAtMs + 1),
+                      "\(name): other deadline does not verify")
+                let otherAction: EnrollmentRules.Action = action == .agree ? .poll : .agree
+                check(!verifies(envelope, mac: mac.key, phone: phone.key, message: EnrollmentRules.message(for: otherAction)),
+                      "\(name): other action does not verify")
+                check(!verifies(envelope, mac: mac.key, phone: phone.key, message: PresenceRules.message(for: .register)),
+                      "\(name): presence message does not verify")
+                check(!verifies(envelope, mac: phone.key, phone: mac.key), "\(name): swapped keys do not verify")
+                // 登记签名不能当作 presence 签名使用。
+                let presenceInput = try? SignalInput.encode(role: side.role.signalRole, mac: mac.key, phone: phone.key,
+                                                            session: envelope.session,
+                                                            expiresAt: UInt64(envelope.expiresAtMs),
+                                                            message: PresenceRules.message(for: .register))
+                let own = side.role == .mac ? mac.key : phone.key
+                check(presenceInput.map { !own.verify(envelope.signature, for: $0) } == true,
+                      "\(name): not a presence signature")
+            }
+        }
+
+        // 挑战格式和时限：被拒绝时不签名。
+        let valid = hexSession()
+        for bad in ["", String(valid.dropLast()), valid + "0", valid.uppercased(), " " + valid] {
+            expectRejected(.invalidChallenge, "enroll: bad session", mac) {
+                try enroll(mac, .agree, challenge: ticket(session: bad))
+            }
+        }
+        expectRejected(.challengeExpired, "enroll: expires now", mac) {
+            try enroll(mac, .agree, challenge: ticket(offsetMs: 0))
+        }
+        expectRejected(.challengeExpired, "enroll: expired", phone) {
+            try enroll(phone, .poll, challenge: ticket(offsetMs: -1))
+        }
+        expectRejected(.clockAnomaly, "enroll: lifetime too long", phone) {
+            try enroll(phone, .poll, challenge: ticket(offsetMs: 15_001))
+        }
+        expectRejected(.clockAnomaly, "enroll: clock before pairing", mac) {
+            try enroll(mac, .agree, nowMs: pairedAt - 1)
+        }
+        expectRejected(.clockAnomaly, "enroll: invalid clock", mac) { try enroll(mac, .agree, nowMs: -1) }
+        check(ok("enroll: lifetime boundary", { try enroll(mac, .agree, challenge: ticket(offsetMs: 15_000)) }) != nil,
+              "enroll: 15000 ms accepted")
+
+        // 身份和记录代次。
+        expectRejected(.peerNotFound, "enroll: unknown id", mac) { try enroll(mac, .agree, peerID: "phone-2") }
+        expectRejected(.peerNotFound, "enroll: malformed id", phone) { try enroll(phone, .poll, peerID: "mac 1") }
+        expectRejected(.peerKeyChanged, "enroll: random fingerprint", mac) {
+            try enroll(mac, .agree, fingerprint: randomKey().fingerprint)
+        }
+        expectRejected(.pairingChanged, "enroll: pairedAt ahead", mac) { try enroll(mac, .agree, pairedAtMs: pairedAt + 1) }
+        expectRejected(.pairingChanged, "enroll: pairedAt behind", phone) { try enroll(phone, .poll, pairedAtMs: pairedAt - 1) }
+
+        // 本机密钥：不存在或与固定公钥不符都拒绝，不创建、不签名。
+        let storage = MemoryStorage()
+        let store = try TrustedPeerStore(storage: storage)
+        let peerKey = randomKey()
+        try store.trust(peerID: "phone-1", name: "Peer", key: peerKey, pairedAtMs: pairedAt)
+        func signer(_ backend: MemoryKeyBackend, pinned: DeviceKeyPublic) throws -> PresenceSigner {
+            PresenceSigner(role: .mac, localKey: pinned,
+                           key: try DeviceKey(label: label, store: DeviceKeyService(backend: backend)),
+                           peers: store)
+        }
+        @discardableResult
+        func attempt(_ signer: PresenceSigner, _ action: EnrollmentRules.Action = .agree) throws -> EnrollmentEnvelope {
+            try signer.signEnrollment(action: action, peerID: "phone-1", peerFingerprint: peerKey.fingerprint,
+                                      pairedAtMs: pairedAt, challenge: ticket(), nowMs: now)
+        }
+        let empty = MemoryKeyBackend()
+        expectError(.localKeyMissing, "enroll key: missing") { try attempt(try signer(empty, pinned: randomKey())) }
+        check(empty.generateCount == 0 && empty.signCount == 0, "enroll key: missing creates nothing and signs nothing")
+        let present = MemoryKeyBackend()
+        let created = try DeviceKeyService(backend: present).create(label: label)
+        expectError(.localKeyChanged, "enroll key: pinned public key differs") {
+            try attempt(try signer(present, pinned: randomKey()))
+        }
+        check(present.signCount == 0, "enroll key: mismatch does not sign")
+        check(try attempt(try signer(present, pinned: created), .poll).role == .mac, "enroll key: pinned public key matches")
+
+        // 撤销后不能签；重新配对后旧指纹和旧代次都不能签。
+        let (owner, _) = try fixture()
+        try owner.store.revoke(peerID: "phone-1", atMs: now - 10)
+        expectRejected(.peerRevoked, "enroll: revoked", owner) { try enroll(owner, .agree) }
+        let rotated = randomKey()
+        let repairedAt = now - 5
+        try owner.store.repair(peerID: "phone-1", name: "Phone", key: rotated, pairedAtMs: repairedAt)
+        expectRejected(.peerKeyChanged, "enroll repair: old fingerprint", owner) { try enroll(owner, .agree) }
+        expectRejected(.pairingChanged, "enroll repair: new fingerprint with old pairing time", owner) {
+            try enroll(owner, .agree, fingerprint: rotated.fingerprint)
+        }
+        guard let envelope = ok("enroll repair: sign", {
+            try enroll(owner, .poll, fingerprint: rotated.fingerprint, pairedAtMs: repairedAt)
+        }) else { return }
+        check(verifies(envelope, mac: owner.key, phone: rotated), "enroll repair: signed against the rotated key")
+        check(!verifies(envelope, mac: owner.key, phone: owner.peerKey), "enroll repair: old key does not verify")
     }
 }

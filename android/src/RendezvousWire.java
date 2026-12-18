@@ -66,9 +66,26 @@ final class RendezvousWire {
      */
     static String packetRequest(String id, String action, String protocol, String role, String session,
                                 long expiresAt, byte[] signature, byte[] message) {
-        return "{\"id\":\"" + id + "\",\"action\":\"" + action + "\",\"packet\":{\"protocol\":\"" + protocol
-            + "\",\"session\":\"" + session + "\",\"role\":\"" + role + "\",\"expiresAt\":" + expiresAt
-            + ",\"signature\":\"" + base64(signature) + "\",\"message\":\"" + base64(message) + "\"}}";
+        return "{\"id\":\"" + id + "\",\"action\":\"" + action + "\",\"packet\":"
+            + packet(protocol, role, session, expiresAt, signature, message) + "}";
+    }
+
+    /**
+     * 路由登记：{"op","packet"}，没有路由标识。op 只能是 enroll-agree 或 enroll-poll，
+     * 与 direct/rendezvous.js 的 enrollOnly 分支一致。
+     */
+    static String enrollRequest(String op, String protocol, String role, String session, long expiresAt,
+                                byte[] signature, byte[] message) {
+        return "{\"op\":\"" + op + "\",\"packet\":"
+            + packet(protocol, role, session, expiresAt, signature, message) + "}";
+    }
+
+    /** 现有六字段签名信封。 */
+    private static String packet(String protocol, String role, String session, long expiresAt,
+                                 byte[] signature, byte[] message) {
+        return "{\"protocol\":\"" + protocol + "\",\"session\":\"" + session + "\",\"role\":\"" + role
+            + "\",\"expiresAt\":" + expiresAt + ",\"signature\":\"" + base64(signature)
+            + "\",\"message\":\"" + base64(message) + "\"}";
     }
 
     // MARK: - 读取

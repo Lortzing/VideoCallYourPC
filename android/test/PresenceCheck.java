@@ -40,6 +40,7 @@ public final class PresenceCheck {
         try {
             envelopes();
             operations();
+            enrollment();
             requestFormat();
             targetPinning();
             revocationAndKeyChange();
@@ -354,6 +355,165 @@ public final class PresenceCheck {
             () -> Presence.sign(other, fixture.peers, counted, Presence.Operation.REGISTER, session, NOW + 1_000L,
                 fixture.clock));
         check(counting.signCalls == 0, "forbidden operation does not sign");
+    }
+
+    // MARK: - 路由登记
+
+    private static void enrollment() throws Exception {
+        check(Arrays.equals(Presence.enrollMessage(Presence.EnrollAction.AGREE),
+            utf8("vcdirect-enroll/1/agree")), "agree message text");
+        check(Arrays.equals(Presence.enrollMessage(Presence.EnrollAction.POLL),
+            utf8("vcdirect-enroll/1/poll")), "poll message text");
+        check(Presence.enrollMessage(null) == null, "null action has no message");
+        check("vcdirect-enroll/1".equals(Presence.ENROLL_DOMAIN) && Presence.ENROLL_TTL_MS == 15000L,
+            "enrollment domain and window");
+        // 两个域的消息互不相等：登记签名不能当作在线登记，登记请求也满足不了在线登记。
+        boolean disjoint = true;
+        for (Presence.EnrollAction action : Presence.EnrollAction.values()) {
+            byte[] enrolled = Presence.enrollMessage(action);
+            disjoint &= !new String(enrolled, StandardCharsets.US_ASCII).startsWith(Presence.MESSAGE_PREFIX);
+            for (Presence.Operation operation : Presence.Operation.values()) {
+                disjoint &= !Arrays.equals(enrolled, Presence.message(operation));
+            }
+        }
+        check(disjoint, "enrollment and presence messages are disjoint");
+
+        Fixture fixture = new Fixture();
+        Presence.Target target = fixture.target();
+        for (Presence.EnrollAction action : new Presence.EnrollAction[] {Presence.EnrollAction.AGREE,
+            Presence.EnrollAction.POLL}) {
+            String session = fixture.challenge();
+            long expiresAt = NOW + 5_000L;
+            Presence.Envelope envelope = Presence.signEnrollment(fixture.local, fixture.peers, target, action,
+                session, expiresAt, fixture.clock);
+            check(envelope.protocol().equals("vcdirect/1"), action + " protocol");
+            check(envelope.role().equals("phone"), action + " role is phone");
+            check(envelope.session().equals(session) && envelope.expiresAt() == expiresAt,
+                action + " challenge and expiry");
+            byte[] expected = utf8("vcdirect-enroll/1/" + action.wire());
+            check(Arrays.equals(envelope.message(), expected), action + " message is exact ASCII");
+            byte[] signature = envelope.signature();
+            check(signature.length >= 8 && signature.length <= 72, action + " signature is DER sized");
+            byte[] input = signingInput(fixture.mac.fingerprint(), fixture.localKey.fingerprint(), session,
+                expiresAt, expected);
+            check(fixture.localKey.verify(signature, input), action + " signature verifies over the envelope");
+            check(!fixture.mac.verify(signature, input), action + " peer key does not verify it");
+            check(!fixture.localKey.verify(signature, signingInput(fixture.localKey.fingerprint(),
+                fixture.mac.fingerprint(), session, expiresAt, expected)),
+                action + " swapped roles do not verify");
+            check(!fixture.localKey.verify(signature, signingInput(fixture.mac.fingerprint(),
+                fixture.localKey.fingerprint(), session, expiresAt + 1, expected)),
+                action + " changed expiry does not verify");
+            check(!fixture.localKey.verify(signature, signingInput(fixture.mac.fingerprint(),
+                fixture.localKey.fingerprint(), repeat("0", 64), expiresAt, expected)),
+                action + " changed challenge does not verify");
+            // 同一轮的在线登记签名不是登记签名，反之亦然。
+            Presence.Envelope presence = Presence.sign(fixture.local, fixture.peers, target,
+                Presence.Operation.LOOKUP, session, expiresAt, fixture.clock);
+            check(!fixture.localKey.verify(presence.signature(), input)
+                && !fixture.localKey.verify(signature, signingInput(fixture.mac.fingerprint(),
+                fixture.localKey.fingerprint(), session, expiresAt, presence.message())),
+                action + " presence and enrollment signatures do not cross");
+            String text = envelope.toString();
+            check(!text.contains(session) && !text.contains(hex(signature)) && !text.contains(hex(expected)),
+                action + " envelope text hides challenge, signature and message");
+        }
+
+        // 系统时钟重载走同一套核对。
+        Presence.Envelope system = Presence.signEnrollment(fixture.local, fixture.peers, target,
+            Presence.EnrollAction.POLL, fixture.challenge(), System.currentTimeMillis() + 5_000L);
+        check(system.role().equals("phone")
+            && Arrays.equals(system.message(), utf8("vcdirect-enroll/1/poll")), "system clock overload");
+
+        // 参数格式。
+        int signed = fixture.backend.signCalls;
+        String session = fixture.challenge();
+        expectError(PresenceError.INVALID_REQUEST, "null action",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, target, null, session, NOW + 1_000L,
+                fixture.clock));
+        expectError(PresenceError.INVALID_REQUEST, "null local key",
+            () -> Presence.signEnrollment(null, fixture.peers, target, Presence.EnrollAction.AGREE, session,
+                NOW + 1_000L, fixture.clock));
+        expectError(PresenceError.INVALID_REQUEST, "null store",
+            () -> Presence.signEnrollment(fixture.local, null, target, Presence.EnrollAction.AGREE, session,
+                NOW + 1_000L, fixture.clock));
+        expectError(PresenceError.INVALID_REQUEST, "null target",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, null, Presence.EnrollAction.AGREE,
+                session, NOW + 1_000L, fixture.clock));
+        expectError(PresenceError.INVALID_REQUEST, "null clock",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.AGREE,
+                session, NOW + 1_000L, null));
+        for (final String value : new String[] {null, "", session.toUpperCase(), session.substring(1),
+            session + "0", repeat("z", 64), repeat("0", 63) + "/"}) {
+            expectError(PresenceError.INVALID_REQUEST, "challenge format",
+                () -> Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.POLL,
+                    value, NOW + 1_000L, fixture.clock));
+        }
+
+        // 时限：与在线登记相同，最长 15000 毫秒。
+        expectError(PresenceError.EXPIRED, "expiry exactly at now",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.AGREE,
+                session, NOW, fixture.clock));
+        expectError(PresenceError.EXPIRED, "expired challenge",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.AGREE,
+                session, NOW - 1, fixture.clock));
+        expectError(PresenceError.EXPIRED, "negative expiry",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.AGREE,
+                session, -1L, fixture.clock));
+        expectError(PresenceError.EXPIRED, "window beyond 15000 ms",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.AGREE,
+                session, NOW + Presence.ENROLL_TTL_MS + 1, fixture.clock));
+        check(Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.AGREE, session,
+            NOW + Presence.ENROLL_TTL_MS, fixture.clock).expiresAt() == NOW + Presence.ENROLL_TTL_MS,
+            "expiry at the full 15000 ms window is accepted");
+        fixture.clock.now = PAIRED_AT - 1;
+        expectError(PresenceError.CLOCK, "clock before pairing time",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.POLL,
+                session, PAIRED_AT, fixture.clock));
+        fixture.clock.now = -1;
+        expectError(PresenceError.CLOCK, "negative clock",
+            () -> Presence.signEnrollment(fixture.local, fixture.peers, target, Presence.EnrollAction.POLL,
+                session, 0L, fixture.clock));
+        fixture.clock.now = NOW;
+        check(fixture.backend.signCalls == signed + 1, "refused enrollment requests never reach the key");
+
+        // 每次签名都重新核对可信记录、写入代数和本机密钥。
+        Fixture revoked = new Fixture();
+        Presence.Target held = revoked.target();
+        revoked.peers.revoke(revoked.mac, NOW - 1_000L);
+        expectError(PresenceError.REVOKED, "revoked peer at enroll",
+            () -> Presence.signEnrollment(revoked.local, revoked.peers, held, Presence.EnrollAction.AGREE,
+                revoked.challenge(), NOW + 1_000L, revoked.clock));
+        check(revoked.backend.signCalls == 0, "revoked peer never reaches the key at enroll");
+
+        Fixture generation = new Fixture();
+        Presence.Target pinned = generation.target();
+        generation.peers.pair(DeviceKeyPublic.parse(x963((ECPublicKey) softwareKey().getPublic())), "Second",
+            PAIRED_AT);
+        expectError(PresenceError.GENERATION_CHANGED, "generation changed at enroll",
+            () -> Presence.signEnrollment(generation.local, generation.peers, pinned,
+                Presence.EnrollAction.POLL, generation.challenge(), NOW + 1_000L, generation.clock));
+
+        Fixture replaced = new Fixture();
+        Presence.Target stale = replaced.target();
+        replaced.backend.replace();
+        expectError(PresenceError.LOCAL_KEY_CHANGED, "replaced key at enroll",
+            () -> Presence.signEnrollment(replaced.local, replaced.peers, stale, Presence.EnrollAction.AGREE,
+                replaced.challenge(), NOW + 1_000L, replaced.clock));
+        check(replaced.backend.signCalls == 0, "replaced key never signs at enroll");
+
+        Fixture staleStore = new Fixture();
+        Presence.Target staleTarget = staleStore.target();
+        new TrustedPeers(staleStore.directory).rename(staleStore.mac, "Renamed");
+        expectError(PresenceError.STORE_UNAVAILABLE, "stale store at enroll",
+            () -> Presence.signEnrollment(staleStore.local, staleStore.peers, staleTarget,
+                Presence.EnrollAction.POLL, staleStore.challenge(), NOW + 1_000L, staleStore.clock));
+
+        Fixture faulty = new Fixture();
+        faulty.backend.signFault = DeviceKeyException.of(DeviceKeyError.SIGNING_FAILED, 7, "sign");
+        expectError(PresenceError.SIGNING_FAILED, "signing failure at enroll",
+            () -> Presence.signEnrollment(faulty.local, faulty.peers, faulty.target(),
+                Presence.EnrollAction.AGREE, faulty.challenge(), NOW + 1_000L, faulty.clock));
     }
 
     // MARK: - 格式

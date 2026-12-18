@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out=.local/presence-test
 mkdir -p "$out/classes"
-node --test test/{rendezvous,presence,signed-session,session,negotiation,ice-policy,pairing}.js
+node --test test/{enrollment,enrollment-http,rendezvous,presence,signed-session,session,negotiation,ice-policy,pairing}.js
 swiftc -parse-as-library native/{DeviceKey,TrustedPeers,SignalInput,Presence}.swift \
  test/PresenceCheck.swift -o "$out/apple"
 "$out/apple"

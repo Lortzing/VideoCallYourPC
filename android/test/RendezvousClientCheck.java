@@ -44,6 +44,9 @@ public final class RendezvousClientCheck {
     private static final String OTHER_ROUTE = repeat("c", 64);
     private static final String SESSION = repeat("b", 64);
     private static final long CALL_EXPIRES = NOW + 20_000L;
+    /** 登记轮次：从配对通道取得的挑战及其期限。 */
+    private static final String ROUND = repeat("d", 64);
+    private static final long ROUND_EXPIRES = NOW + Presence.ENROLL_TTL_MS;
     private static final String CRLF = "\r\n";
     private static final List<String> WIRE_CODES = Arrays.asList("rendezvous-wire: shape",
         "rendezvous-wire: trailing", "rendezvous-wire: value", "rendezvous-wire: structure",
@@ -74,6 +77,11 @@ public final class RendezvousClientCheck {
             submit();
             secrecy();
             session();
+            enrollShape();
+            enrollResponses();
+            enrollChallenges();
+            enrollIdentity();
+            enrollSecrecy();
         } finally {
             deleteTree(root.toFile());
         }
@@ -101,6 +109,26 @@ public final class RendezvousClientCheck {
     private static void expectFailure(RendezvousClient.Outcome outcome, RendezvousClient.Reason reason,
                                       String label) {
         expectFailure(outcome, reason, null, label);
+    }
+
+    private static void expect(RendezvousClient.Enrollment.Result result,
+                               RendezvousClient.Enrollment.State state, String label) {
+        check(result.state() == state && result.reason() == RendezvousClient.Reason.NONE
+            && result.presenceError() == null && !result.isFailed(), label + ": expected " + state
+            + ", got " + result);
+    }
+
+    private static void expectEnrollFailure(RendezvousClient.Enrollment.Result result,
+                                            RendezvousClient.Reason reason, String label) {
+        expectEnrollFailure(result, reason, null, label);
+    }
+
+    private static void expectEnrollFailure(RendezvousClient.Enrollment.Result result,
+                                            RendezvousClient.Reason reason, PresenceError presenceError,
+                                            String label) {
+        check(result.state() == RendezvousClient.Enrollment.State.FAILED && result.reason() == reason
+            && result.presenceError() == presenceError && result.route() == null && !result.complete()
+            && result.isFailed(), label + ": expected FAILED " + reason + ", got " + result);
     }
 
     private static void expectFailure(RendezvousClient.Outcome outcome, RendezvousClient.Reason reason,
@@ -178,6 +206,19 @@ public final class RendezvousClientCheck {
         } catch (RendezvousWire.WireException error) {
             return null;
         }
+    }
+
+    private static String op(Request request) {
+        try {
+            return RendezvousWire.string(object(RendezvousWire.parseAny(request.body)), "op");
+        } catch (RendezvousWire.WireException error) {
+            return null;
+        }
+    }
+
+    /** 登记请求一律返回给定响应，其余请求交给替身。 */
+    private static Function<Request, Reply> enrollReply(Reply reply) {
+        return request -> op(request) == null ? null : reply;
     }
 
     /** 挑战照常由替身回答，其余请求一律返回给定响应。 */
@@ -308,6 +349,27 @@ public final class RendezvousClientCheck {
         }
     }
 
+    /** 记录每次登记签名的签名器，内部仍是真实的 Presence.signEnrollment。 */
+    private static final class RecordingEnrollmentSigner implements RendezvousClient.EnrollmentSigner {
+        final List<Presence.EnrollAction> actions = new ArrayList<>();
+        final List<String> sessions = new ArrayList<>();
+        final List<Long> expiries = new ArrayList<>();
+        private final RendezvousClient.EnrollmentSigner bound;
+
+        RecordingEnrollmentSigner(RendezvousClient.EnrollmentSigner bound) {
+            this.bound = bound;
+        }
+
+        @Override
+        public Presence.Envelope sign(Presence.EnrollAction action, String session, long expiresAt)
+            throws PresenceException {
+            actions.add(action);
+            sessions.add(session);
+            expiries.add(expiresAt);
+            return bound.sign(action, session, expiresAt);
+        }
+    }
+
     /** 一套独立的测试环境：内存密钥、本机身份、临时目录里的可信记录和注入时钟。 */
     private static final class Fixture {
         final InMemoryBackend backend = new InMemoryBackend();
@@ -321,6 +383,7 @@ public final class RendezvousClientCheck {
         final String macId = hex(mac.fingerprint());
         final Presence.Target target;
         final RecordingSigner signer;
+        final RecordingEnrollmentSigner enrollmentSigner;
 
         Fixture() throws Exception {
             local = new DeviceKey(LABEL, new DeviceKeyService(backend));
@@ -330,6 +393,8 @@ public final class RendezvousClientCheck {
             peers.pair(mac, "Mac", PAIRED_AT);
             target = Presence.target(local, localKey.x963(), peers, macId, mac.x963(), PAIRED_AT);
             signer = new RecordingSigner(RendezvousClient.presenceSigner(local, peers, target, clock));
+            enrollmentSigner = new RecordingEnrollmentSigner(
+                RendezvousClient.presenceEnrollmentSigner(local, peers, target, clock));
         }
 
         void close() {
@@ -534,6 +599,11 @@ public final class RendezvousClientCheck {
         int presences;
         int signals;
         int delivered;
+        /** 登记轮次：session → {期限, 手机是否已同意}；路由标识在替身创建时随机生成。 */
+        final Map<String, Object[]> rounds = new HashMap<>();
+        final String enrolledRoute = randomId();
+        boolean macAgreed;
+        int enrolled;
         Function<Request, Reply> override;
 
         FakeV1(Fixture fixture, String routeId) {
@@ -544,6 +614,10 @@ public final class RendezvousClientCheck {
 
         void online(long leaseMs) {
             until = now.now + leaseMs;
+        }
+
+        void openRound(String session, long expiresAt) {
+            rounds.put(session, new Object[] {expiresAt, Boolean.FALSE});
         }
 
         /** Mac 角色投递一份已签名的描述。 */
@@ -576,6 +650,8 @@ public final class RendezvousClientCheck {
                 shapeErrors.add("http");
                 return error("rejected");
             }
+            // 登记请求没有路由标识，只有 op 和信封。
+            if (root.containsKey("op")) return enroll(root);
             String action = RendezvousWire.string(root, "action");
             // 挑战之外的每个请求都算一次投递，即使随后因路由或格式被拒。
             if (!"challenge".equals(action)) delivered++;
@@ -645,6 +721,41 @@ public final class RendezvousClientCheck {
             return error("rejected");
         }
 
+        /** direct/enrollment.js 的 read、agree、poll：先验签，再核对轮次、期限和精确消息。 */
+        private Reply enroll(Map<String, Object> root) throws RendezvousWire.WireException, IOException {
+            enrolled++;
+            RendezvousWire.fields(root, "op", "packet");
+            String op = RendezvousWire.string(root, "op");
+            if (!"enroll-agree".equals(op) && !"enroll-poll".equals(op)) return error("rejected");
+            Map<String, Object> packet = RendezvousWire.fields(RendezvousWire.value(root, "packet"),
+                "protocol", "session", "role", "expiresAt", "signature", "message");
+            String session = RendezvousWire.string(packet, "session");
+            String role = RendezvousWire.string(packet, "role");
+            long expiresAt = RendezvousWire.integer(packet, "expiresAt");
+            byte[] signature = RendezvousWire.unbase64(RendezvousWire.string(packet, "signature"));
+            byte[] message = RendezvousWire.unbase64(RendezvousWire.string(packet, "message"));
+            if (!"vcdirect/1".equals(RendezvousWire.string(packet, "protocol")) || !"phone".equals(role)) {
+                return error("rejected");
+            }
+            if (expiresAt <= now.now) return error("expired");
+            Object[] round = rounds.get(session);
+            if (round == null || (Long) round[0] != expiresAt) return error("rejected");
+            boolean agree = "enroll-agree".equals(op);
+            if (!Arrays.equals(message, utf8("vcdirect-enroll/1/" + (agree ? "agree" : "poll")))) {
+                return error("rejected");
+            }
+            if (!verify(role, session, expiresAt, message, signature)) return error("rejected");
+            boolean agreed = (Boolean) round[1];
+            if (agree) {
+                if (agreed) return error("rejected");
+                round[1] = Boolean.TRUE;
+                return Reply.ok("{\"agreed\":true,\"complete\":" + macAgreed + "}");
+            }
+            if (!agreed) return error("rejected");
+            if (!macAgreed) return Reply.ok("{\"pending\":true}");
+            return Reply.ok("{\"route\":\"" + enrolledRoute + "\"}");
+        }
+
         private String pollBody(long time) {
             boolean online = until > time;
             String callText = "null";
@@ -704,12 +815,15 @@ public final class RendezvousClientCheck {
         final FakeV1 fake;
         final Stub stub;
         final RendezvousClient client;
+        final RendezvousClient.Enrollment enrollment;
 
-        Harness(Fixture fixture, FakeV1 fake, Stub stub, RendezvousClient client) {
+        Harness(Fixture fixture, FakeV1 fake, Stub stub, RendezvousClient client,
+                RendezvousClient.Enrollment enrollment) {
             this.fixture = fixture;
             this.fake = fake;
             this.stub = stub;
             this.client = client;
+            this.enrollment = enrollment;
         }
 
         void close() {
@@ -727,9 +841,12 @@ public final class RendezvousClientCheck {
         FakeV1 fake = new FakeV1(fixture, ROUTE);
         Stub stub = new Stub(fake::reply);
         fake.port = stub.port();
-        RendezvousClient client = new RendezvousClient(RendezvousClient.endpoint(stub.url(), true), ROUTE,
-            fixture.signer, fixture.clock, connectTimeoutMs, readTimeoutMs);
-        return new Harness(fixture, fake, stub, client);
+        RendezvousClient.Endpoint endpoint = RendezvousClient.endpoint(stub.url(), true);
+        RendezvousClient client = new RendezvousClient(endpoint, ROUTE, fixture.signer, fixture.clock,
+            connectTimeoutMs, readTimeoutMs);
+        RendezvousClient.Enrollment enrollment = RendezvousClient.enrollment(endpoint,
+            fixture.enrollmentSigner, fixture.clock, connectTimeoutMs, readTimeoutMs);
+        return new Harness(fixture, fake, stub, client, enrollment);
     }
 
     private static boolean rejectsEndpoint(String spec, boolean allowLoopback) {
@@ -1575,6 +1692,408 @@ public final class RendezvousClientCheck {
             expect(h.client.lookup(), RendezvousClient.Kind.PENDING_CALL, "session: still pending");
             f.clock.now = NOW + 210000;
             expect(h.client.lookup(), RendezvousClient.Kind.OFFLINE, "session: lease and call end together");
+        } finally {
+            h.close();
+        }
+    }
+
+    // MARK: - 路由登记：正确请求
+
+    private static void enrollShape() throws Exception {
+        Harness h = harness();
+        try {
+            FakeV1 fake = h.fake;
+            Fixture f = h.fixture;
+            fake.openRound(ROUND, ROUND_EXPIRES);
+            int before = h.stub.requests.size();
+
+            RendezvousClient.Enrollment.Result agreed = h.enrollment.agree(ROUND, ROUND_EXPIRES);
+            expect(agreed, RendezvousClient.Enrollment.State.AGREED, "enroll: agree");
+            check(!agreed.complete() && agreed.route() == null, "enroll: not complete before the Mac agrees");
+            check(h.stub.requests.size() == before + 1, "enroll: one request, no challenge round trip");
+            Request request = h.stub.requests.get(before);
+            check("POST".equals(request.method) && "/v1".equals(request.path)
+                && ("127.0.0.1:" + h.stub.port()).equals(request.headers.get("host"))
+                && "application/json".equals(request.headers.get("content-type"))
+                && !request.headers.containsKey("origin"), "enroll: HTTP request line and headers");
+            Map<String, Object> body = object(RendezvousWire.parseAny(request.body));
+            // 恰好两个键：没有路由标识，也没有 action。
+            RendezvousWire.fields(body, "op", "packet");
+            check("enroll-agree".equals(RendezvousWire.string(body, "op")), "enroll: agree op");
+            Map<String, Object> packet = RendezvousWire.fields(RendezvousWire.value(body, "packet"),
+                "protocol", "session", "role", "expiresAt", "signature", "message");
+            check("vcdirect/1".equals(RendezvousWire.string(packet, "protocol"))
+                && "phone".equals(RendezvousWire.string(packet, "role"))
+                && ROUND.equals(RendezvousWire.string(packet, "session"))
+                && RendezvousWire.integer(packet, "expiresAt") == ROUND_EXPIRES, "enroll: agree envelope");
+            byte[] message = RendezvousWire.unbase64(RendezvousWire.string(packet, "message"));
+            byte[] signature = RendezvousWire.unbase64(RendezvousWire.string(packet, "signature"));
+            check(Arrays.equals(message, utf8("vcdirect-enroll/1/agree")), "enroll: agree message is exact ASCII");
+            check(signature.length >= 8 && signature.length <= 72
+                && fake.verify("phone", ROUND, ROUND_EXPIRES, message, signature),
+                "enroll: agree signature verifies over the round");
+            check(f.enrollmentSigner.actions.equals(Arrays.asList(Presence.EnrollAction.AGREE))
+                && f.enrollmentSigner.sessions.equals(Arrays.asList(ROUND))
+                && f.enrollmentSigner.expiries.equals(Arrays.asList(ROUND_EXPIRES)),
+                "enroll: signer signs the round it was given");
+            check(fake.enrolled == 1 && fake.shapeErrors.isEmpty(), "enroll: mailbox view after agree");
+
+            RendezvousClient.Enrollment.Result pending = h.enrollment.poll(ROUND, ROUND_EXPIRES);
+            expect(pending, RendezvousClient.Enrollment.State.PENDING, "enroll: poll before the Mac agrees");
+            check(pending.route() == null && !pending.complete(), "enroll: pending carries nothing");
+            Map<String, Object> pollBody = object(RendezvousWire.parseAny(h.stub.requests.get(before + 1).body));
+            RendezvousWire.fields(pollBody, "op", "packet");
+            Map<String, Object> pollPacket = RendezvousWire.fields(RendezvousWire.value(pollBody, "packet"),
+                "protocol", "session", "role", "expiresAt", "signature", "message");
+            check("enroll-poll".equals(RendezvousWire.string(pollBody, "op"))
+                && Arrays.equals(RendezvousWire.unbase64(RendezvousWire.string(pollPacket, "message")),
+                utf8("vcdirect-enroll/1/poll")), "enroll: poll op and message");
+
+            fake.macAgreed = true;
+            RendezvousClient.Enrollment.Result routed = h.enrollment.poll(ROUND, ROUND_EXPIRES);
+            expect(routed, RendezvousClient.Enrollment.State.ROUTE, "enroll: route after both agree");
+            check(fake.enrolledRoute.equals(routed.route()) && RendezvousWire.isId(routed.route()),
+                "enroll: route is the one the mailbox assigned");
+            check(h.stub.requests.size() == before + 3 && fake.enrolled == 3 && fake.shapeErrors.isEmpty(),
+                "enroll: one request per operation");
+
+            expectEnrollFailure(h.enrollment.agree(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.REJECTED,
+                "enroll: agreeing twice is refused");
+            expectEnrollFailure(h.enrollment.poll(repeat("f", 64), ROUND_EXPIRES),
+                RendezvousClient.Reason.REJECTED, "enroll: unknown round");
+            String second = repeat("e", 64);
+            fake.openRound(second, ROUND_EXPIRES);
+            expectEnrollFailure(h.enrollment.poll(second, ROUND_EXPIRES), RendezvousClient.Reason.REJECTED,
+                "enroll: poll needs the phone's own agreement");
+            RendezvousClient.Enrollment.Result complete = h.enrollment.agree(second, ROUND_EXPIRES);
+            expect(complete, RendezvousClient.Enrollment.State.AGREED, "enroll: agree on a second round");
+            check(complete.complete(), "enroll: complete once the Mac has agreed");
+            expect(h.enrollment.poll(second, ROUND_EXPIRES), RendezvousClient.Enrollment.State.ROUTE,
+                "enroll: second round has its own route");
+            check(fake.enrolledRoute.equals(h.enrollment.poll(second, ROUND_EXPIRES).route()),
+                "enroll: route is stable across polls");
+
+            // 服务端时钟已过期限：请求到达时被拒，客户端不能把它当成成功。
+            FakeClock ahead = new FakeClock();
+            ahead.now = ROUND_EXPIRES;
+            fake.now = ahead;
+            expectEnrollFailure(h.enrollment.poll(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.REJECTED,
+                "enroll: round expired at the mailbox");
+        } finally {
+            h.close();
+        }
+    }
+
+    // MARK: - 路由登记：响应
+
+    private static void enrollResponses() throws Exception {
+        Harness h = harness();
+        try {
+            h.fake.openRound(ROUND, ROUND_EXPIRES);
+            int before = h.stub.requests.size();
+            String route = repeat("9", 64);
+
+            String[] agreeBodies = {"{\"agreed\":true,\"complete\":false}",
+                "{\"agreed\":true,\"complete\":true}", " { \"complete\" : true , \"agreed\" : true } "};
+            boolean[] completes = {false, true, true};
+            for (int index = 0; index < agreeBodies.length; index++) {
+                h.fake.override = enrollReply(Reply.ok(agreeBodies[index]));
+                RendezvousClient.Enrollment.Result result = h.enrollment.agree(ROUND, ROUND_EXPIRES);
+                expect(result, RendezvousClient.Enrollment.State.AGREED, "enroll: agree response " + index);
+                check(result.complete() == completes[index] && result.route() == null,
+                    "enroll: agree complete flag " + index);
+            }
+            String[] agreeBad = {"{\"agreed\":false,\"complete\":true}", "{\"agreed\":true,\"complete\":1}",
+                "{\"agreed\":true,\"complete\":\"true\"}", "{\"agreed\":true}", "{\"complete\":true}",
+                "{\"agreed\":true,\"complete\":true,\"route\":\"" + route + "\"}",
+                "{\"agreed\":1,\"complete\":true}", "{\"agreed\":null,\"complete\":true}",
+                "{\"pending\":true}", "{\"route\":\"" + route + "\"}", "{}", "true", "",
+                "{\"agreed\":true,\"complete\":true}{\"agreed\":true,\"complete\":true}",
+                "{\"agreed\":true,\"agreed\":true,\"complete\":true}", "{\"agreed\":true,\"complete\":null}"};
+            for (int index = 0; index < agreeBad.length; index++) {
+                h.fake.override = enrollReply(Reply.ok(agreeBad[index]));
+                expectEnrollFailure(h.enrollment.agree(ROUND, ROUND_EXPIRES),
+                    RendezvousClient.Reason.MALFORMED, "enroll: malformed agree response " + index);
+            }
+
+            h.fake.override = enrollReply(Reply.ok("{\"pending\":true}"));
+            expect(h.enrollment.poll(ROUND, ROUND_EXPIRES), RendezvousClient.Enrollment.State.PENDING,
+                "enroll: pending response");
+            h.fake.override = enrollReply(Reply.ok("{\"route\":\"" + route + "\"}"));
+            RendezvousClient.Enrollment.Result routed = h.enrollment.poll(ROUND, ROUND_EXPIRES);
+            expect(routed, RendezvousClient.Enrollment.State.ROUTE, "enroll: route response");
+            check(route.equals(routed.route()), "enroll: route is returned exactly");
+            h.fake.override = enrollReply(Reply.ok(" { \"route\" : \"" + route + "\" } "));
+            check(route.equals(h.enrollment.poll(ROUND, ROUND_EXPIRES).route()), "enroll: route with whitespace");
+            String[] pollBad = {"{\"pending\":false}", "{\"pending\":1}", "{\"pending\":null}",
+                "{\"pending\":true,\"route\":\"" + route + "\"}",
+                "{\"route\":\"" + repeat("ab", 32).toUpperCase() + "\"}",
+                "{\"route\":\"" + route.substring(1) + "\"}",
+                "{\"route\":\"" + route + "0\"}", "{\"route\":\"" + repeat("z", 64) + "\"}",
+                "{\"route\":1}", "{\"route\":null}", "{\"route\":[\"" + route + "\"]}", "{}",
+                "{\"agreed\":true,\"complete\":true}", "{\"route\":\"" + route + "\",\"x\":1}",
+                "{\"pending\":true,\"x\":1}", "{\"route\":\"" + route + "\"}{\"route\":\"" + route + "\"}"};
+            for (int index = 0; index < pollBad.length; index++) {
+                h.fake.override = enrollReply(Reply.ok(pollBad[index]));
+                expectEnrollFailure(h.enrollment.poll(ROUND, ROUND_EXPIRES),
+                    RendezvousClient.Reason.MALFORMED, "enroll: malformed poll response " + index);
+            }
+
+            Object[][] statuses = {
+                {Reply.status(400, "{\"error\":\"rejected\"}"), RendezvousClient.Reason.REJECTED},
+                {Reply.status(400, "{\"error\":\"too-many-challenges\"}"),
+                    RendezvousClient.Reason.TOO_MANY_CHALLENGES},
+                {Reply.status(400, "{\"error\":\"too-many-pairs\"}"), RendezvousClient.Reason.REJECTED},
+                {Reply.status(400, "{\"error\":\"not-agreed\"}"), RendezvousClient.Reason.REJECTED},
+                {Reply.status(400, "{\"error\":5}"), RendezvousClient.Reason.MALFORMED},
+                {Reply.status(400, "x"), RendezvousClient.Reason.MALFORMED},
+                {Reply.status(500, "{}"), RendezvousClient.Reason.STATUS},
+                {Reply.status(204, "{}"), RendezvousClient.Reason.STATUS},
+                {Reply.raw(302, "application/json", utf8("{}"), "http://127.0.0.1:1/v1"),
+                    RendezvousClient.Reason.STATUS},
+                {Reply.raw(200, "text/html", utf8("{\"pending\":true}"), null),
+                    RendezvousClient.Reason.MALFORMED},
+                {Reply.mode(Reply.HANG), RendezvousClient.Reason.TRANSPORT},
+                {Reply.mode(Reply.CLOSE), RendezvousClient.Reason.TRANSPORT},
+                {Reply.mode(Reply.GARBAGE), RendezvousClient.Reason.TRANSPORT},
+            };
+            for (int index = 0; index < statuses.length; index++) {
+                h.fake.override = enrollReply((Reply) statuses[index][0]);
+                expectEnrollFailure(h.enrollment.poll(ROUND, ROUND_EXPIRES),
+                    (RendezvousClient.Reason) statuses[index][1], "enroll: transport and status " + index);
+            }
+            byte[] over = new byte[RendezvousClient.MAX_RESPONSE_BYTES + 1];
+            Arrays.fill(over, (byte) ' ');
+            h.fake.override = enrollReply(Reply.raw(200, "application/json", over, null));
+            expectEnrollFailure(h.enrollment.agree(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.OVERSIZED,
+                "enroll: response too large");
+
+            int calls = agreeBodies.length + agreeBad.length + 3 + pollBad.length + statuses.length + 1;
+            check(h.stub.requests.size() == before + calls, "enroll: every operation is exactly one request");
+
+            ServerSocket closed = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+            int port = closed.getLocalPort();
+            closed.close();
+            RendezvousClient.Enrollment refused = RendezvousClient.enrollment(
+                RendezvousClient.endpoint("http://127.0.0.1:" + port + "/v1", true), h.fixture.enrollmentSigner,
+                h.fixture.clock, 1000, 300);
+            expectEnrollFailure(refused.agree(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.TRANSPORT,
+                "enroll: connection refused");
+            RendezvousClient.Enrollment secure = RendezvousClient.enrollment(
+                RendezvousClient.endpoint("https://127.0.0.1:" + h.stub.port() + "/v1", false),
+                h.fixture.enrollmentSigner, h.fixture.clock, 1000, 300);
+            expectEnrollFailure(secure.poll(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.TRANSPORT,
+                "enroll: https never falls back to plain http");
+        } finally {
+            h.close();
+        }
+    }
+
+    // MARK: - 路由登记：挑战核对
+
+    private static void enrollChallenges() throws Exception {
+        Harness h = harness();
+        try {
+            h.fake.openRound(ROUND, ROUND_EXPIRES);
+            int signs = h.fixture.enrollmentSigner.sessions.size();
+            int sent = h.fake.enrolled;
+            for (String session : new String[] {null, "", ROUND.toUpperCase(), ROUND.substring(1), ROUND + "0",
+                repeat("z", 64), repeat("0", 63) + "/"}) {
+                expectEnrollFailure(h.enrollment.agree(session, ROUND_EXPIRES),
+                    RendezvousClient.Reason.CHALLENGE, "enroll: challenge format");
+                expectEnrollFailure(h.enrollment.poll(session, ROUND_EXPIRES),
+                    RendezvousClient.Reason.CHALLENGE, "enroll: challenge format on poll");
+            }
+            for (long deadline : new long[] {NOW, NOW - 1, 0}) {
+                expectEnrollFailure(h.enrollment.agree(ROUND, deadline), RendezvousClient.Reason.EXPIRED,
+                    "enroll: deadline already passed");
+            }
+            expectEnrollFailure(h.enrollment.poll(ROUND, NOW + Presence.ENROLL_TTL_MS + 1),
+                RendezvousClient.Reason.CHALLENGE, "enroll: deadline beyond 15000 ms");
+            expectEnrollFailure(h.enrollment.agree(ROUND, Long.MAX_VALUE), RendezvousClient.Reason.CHALLENGE,
+                "enroll: far future deadline");
+            h.fixture.clock.now = -1;
+            expectEnrollFailure(h.enrollment.agree(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.IDENTITY,
+                PresenceError.CLOCK, "enroll: invalid local clock");
+            check(h.fixture.enrollmentSigner.sessions.size() == signs, "enroll: nothing is signed on a bad round");
+            check(h.fake.enrolled == sent, "enroll: nothing is delivered on a bad round");
+
+            h.fixture.clock.now = NOW;
+            expect(h.enrollment.agree(ROUND, ROUND_EXPIRES), RendezvousClient.Enrollment.State.AGREED,
+                "enroll: accepted at the 15000 ms bound");
+            h.fixture.clock.now = ROUND_EXPIRES;
+            expectEnrollFailure(h.enrollment.poll(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.EXPIRED,
+                "enroll: local clock ran past the deadline");
+            h.fixture.clock.now = NOW;
+            expect(h.enrollment.poll(ROUND, ROUND_EXPIRES), RendezvousClient.Enrollment.State.PENDING,
+                "enroll: the same round is still live");
+        } finally {
+            h.close();
+        }
+    }
+
+    // MARK: - 路由登记：身份不匹配
+
+    private static void enrollIdentity() throws Exception {
+        Harness revoked = harness();
+        try {
+            revoked.fake.openRound(ROUND, ROUND_EXPIRES);
+            expect(revoked.enrollment.agree(ROUND, ROUND_EXPIRES), RendezvousClient.Enrollment.State.AGREED,
+                "enroll identity: baseline");
+            int sent = revoked.fake.enrolled;
+            revoked.fixture.peers.revoke(revoked.fixture.mac, NOW);
+            expectEnrollFailure(revoked.enrollment.agree(ROUND, ROUND_EXPIRES),
+                RendezvousClient.Reason.IDENTITY, PresenceError.REVOKED, "enroll identity: revoked peer");
+            expectEnrollFailure(revoked.enrollment.poll(ROUND, ROUND_EXPIRES),
+                RendezvousClient.Reason.IDENTITY, PresenceError.REVOKED, "enroll identity: revoked peer on poll");
+            check(revoked.fake.enrolled == sent, "enroll identity: a refused signature is never delivered");
+        } finally {
+            revoked.close();
+        }
+
+        Harness repaired = harness();
+        try {
+            repaired.fake.openRound(ROUND, ROUND_EXPIRES);
+            repaired.fixture.peers.revoke(repaired.fixture.mac, NOW);
+            repaired.fixture.peers.repair(repaired.fixture.mac, "Mac", NOW + 1);
+            expectEnrollFailure(repaired.enrollment.agree(ROUND, ROUND_EXPIRES),
+                RendezvousClient.Reason.IDENTITY, PresenceError.PEER_CHANGED, "enroll identity: re-paired peer");
+        } finally {
+            repaired.close();
+        }
+
+        Harness replaced = harness();
+        try {
+            replaced.fake.openRound(ROUND, ROUND_EXPIRES);
+            replaced.fixture.backend.replace();
+            expectEnrollFailure(replaced.enrollment.poll(ROUND, ROUND_EXPIRES),
+                RendezvousClient.Reason.IDENTITY, PresenceError.LOCAL_KEY_CHANGED,
+                "enroll identity: local key replaced");
+            check(replaced.fake.enrolled == 0, "enroll identity: replaced key never reaches the mailbox");
+        } finally {
+            replaced.close();
+        }
+
+        Harness generation = harness();
+        try {
+            generation.fake.openRound(ROUND, ROUND_EXPIRES);
+            generation.fixture.peers.pair(DeviceKeyPublic.parse(x963((ECPublicKey) softwareKey().getPublic())),
+                "Other", NOW);
+            expectEnrollFailure(generation.enrollment.agree(ROUND, ROUND_EXPIRES),
+                RendezvousClient.Reason.IDENTITY, PresenceError.GENERATION_CHANGED,
+                "enroll identity: store generation changed");
+        } finally {
+            generation.close();
+        }
+
+        Harness h = harness();
+        try {
+            h.fake.openRound(ROUND, ROUND_EXPIRES);
+            Fixture f = h.fixture;
+            RendezvousClient.Endpoint endpoint = RendezvousClient.endpoint(h.stub.url(), true);
+            int sent = h.fake.enrolled;
+            RendezvousClient.EnrollmentSigner[] wrong = {
+                (action, session, expiresAt) -> Presence.signEnrollment(f.local, f.peers, f.target,
+                    action == Presence.EnrollAction.AGREE ? Presence.EnrollAction.POLL
+                        : Presence.EnrollAction.AGREE, session, expiresAt, f.clock),
+                (action, session, expiresAt) -> Presence.signEnrollment(f.local, f.peers, f.target, action,
+                    repeat("e", 64), expiresAt, f.clock),
+                (action, session, expiresAt) -> Presence.signEnrollment(f.local, f.peers, f.target, action,
+                    session, expiresAt - 1, f.clock),
+                // 在线登记的消息不能当作登记信封：客户端不接受任何别的字节。
+                (action, session, expiresAt) -> Presence.sign(f.local, f.peers, f.target,
+                    Presence.Operation.LOOKUP, session, expiresAt, f.clock),
+                (action, session, expiresAt) -> Presence.sign(f.local, f.peers, f.target,
+                    Presence.Operation.DIAL, session, expiresAt, f.clock),
+                (action, session, expiresAt) -> null,
+            };
+            String[] labels = {"other action", "other round", "other deadline", "presence lookup message",
+                "presence dial message", "no envelope"};
+            for (int index = 0; index < wrong.length; index++) {
+                RendezvousClient.Enrollment client = RendezvousClient.enrollment(endpoint, wrong[index],
+                    f.clock);
+                expectEnrollFailure(client.agree(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.IDENTITY, null,
+                    "enroll identity: signer returned " + labels[index]);
+                expectEnrollFailure(client.poll(ROUND, ROUND_EXPIRES), RendezvousClient.Reason.IDENTITY, null,
+                    "enroll identity: signer returned " + labels[index] + " on poll");
+            }
+            check(h.fake.enrolled == sent, "enroll identity: a mismatched envelope is never delivered");
+
+            Object[][] bad = {{null, f.enrollmentSigner, f.clock, 1000, 300},
+                {endpoint, null, f.clock, 1000, 300}, {endpoint, f.enrollmentSigner, null, 1000, 300},
+                {endpoint, f.enrollmentSigner, f.clock, 99, 300},
+                {endpoint, f.enrollmentSigner, f.clock, 1000, 99},
+                {endpoint, f.enrollmentSigner, f.clock, 10001, 300},
+                {endpoint, f.enrollmentSigner, f.clock, 1000, 10001}};
+            for (Object[] item : bad) {
+                boolean rejected = false;
+                try {
+                    RendezvousClient.enrollment((RendezvousClient.Endpoint) item[0],
+                        (RendezvousClient.EnrollmentSigner) item[1], (Presence.Clock) item[2],
+                        (Integer) item[3], (Integer) item[4]);
+                } catch (IllegalArgumentException error) {
+                    rejected = error.getMessage().startsWith("rendezvous-client: invalid ")
+                        && !error.getMessage().contains(ROUND);
+                }
+                check(rejected, "enroll identity: invalid enrollment client is rejected");
+            }
+            RendezvousClient.enrollment(endpoint, f.enrollmentSigner, f.clock, 100, 100);
+            RendezvousClient.enrollment(endpoint, f.enrollmentSigner, f.clock, 10000, 10000);
+            check(true, "enroll identity: timeout bounds are inclusive");
+            boolean signerRejected = false;
+            try {
+                RendezvousClient.presenceEnrollmentSigner(null, f.peers, f.target, f.clock);
+            } catch (IllegalArgumentException error) {
+                signerRejected = "rendezvous-client: invalid signer".equals(error.getMessage());
+            }
+            check(signerRejected, "enroll identity: signer needs key, store, target and clock");
+            // 旧入口不变：没有路由标识的构造仍然被拒。
+            boolean routeStillRequired = false;
+            try {
+                new RendezvousClient(endpoint, null, f.signer, f.clock);
+            } catch (IllegalArgumentException error) {
+                routeStillRequired = "rendezvous-client: invalid configuration".equals(error.getMessage());
+            }
+            check(routeStillRequired, "enroll identity: the route client still needs its route");
+            expect(h.client.lookup(), RendezvousClient.Kind.OFFLINE, "enroll identity: presence client unaffected");
+        } finally {
+            h.close();
+        }
+    }
+
+    // MARK: - 路由登记：不泄露
+
+    private static void enrollSecrecy() throws Exception {
+        Harness h = harness();
+        try {
+            String second = repeat("7", 64);
+            h.fake.openRound(ROUND, ROUND_EXPIRES);
+            h.fake.openRound(second, ROUND_EXPIRES);
+            RendezvousClient.Enrollment.Result agreed = h.enrollment.agree(second, ROUND_EXPIRES);
+            RendezvousClient.Enrollment.Result pending = h.enrollment.poll(second, ROUND_EXPIRES);
+            h.fake.macAgreed = true;
+            h.enrollment.agree(ROUND, ROUND_EXPIRES);
+            RendezvousClient.Enrollment.Result routed = h.enrollment.poll(ROUND, ROUND_EXPIRES);
+            h.fake.override = enrollReply(Reply.status(400, "{\"error\":\"rejected\"}"));
+            RendezvousClient.Enrollment.Result failedResult = h.enrollment.poll(ROUND, ROUND_EXPIRES);
+            h.fake.override = enrollReply(Reply.ok("{\"route\":\"" + h.fake.enrolledRoute + "\",\"leak\":\""
+                + ROUND + "\"}"));
+            RendezvousClient.Enrollment.Result malformed = h.enrollment.poll(ROUND, ROUND_EXPIRES);
+            String[] texts = {h.enrollment.toString(), agreed.toString(), pending.toString(),
+                routed.toString(), failedResult.toString(), malformed.toString()};
+            for (String text : texts) {
+                check(!text.contains(ROUND) && !text.contains(h.fake.enrolledRoute)
+                    && !text.contains(h.stub.url()), "enroll secrecy: text omits the round, route and address");
+            }
+            check("Enrollment[loopback-http]".equals(h.enrollment.toString()), "enroll secrecy: client text");
+            check("Enrollment.Result[AGREED, complete=false]".equals(agreed.toString()),
+                "enroll secrecy: agreed text");
+            check("Enrollment.Result[PENDING]".equals(pending.toString()), "enroll secrecy: pending text");
+            check("Enrollment.Result[ROUTE]".equals(routed.toString()), "enroll secrecy: route text");
+            check("Enrollment.Result[FAILED, REJECTED]".equals(failedResult.toString()),
+                "enroll secrecy: failure text");
+            check("Enrollment.Result[FAILED, MALFORMED]".equals(malformed.toString()),
+                "enroll secrecy: malformed text");
         } finally {
             h.close();
         }

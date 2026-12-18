@@ -25,15 +25,25 @@ import CryptoKit
         guard let phone = DeviceKeyPublic(x963:reader.readData(ofLength:65)) else { throw Failure.invalid }
         let host = try RendezvousClientCheck.makeSide(role:.mac,key:P256.Signing.PrivateKey(),peerID:"android",
             peerKey:phone,pairedAtMs:Int64(Date().timeIntervalSince1970*1000)-60000)
-        let service = try RendezvousClientCheck.NodeService(mac:host.publicKey,phone:phone)
-        defer { service.stop() }
-        let client = try RendezvousClient(endpoint:service.url,routeID:service.routeID,signer:host.signer,
-            target:host.target,nowMs:{Int64(Date().timeIntervalSince1970*1000)},testLoopbackPort:UInt16(service.url.port!))
+        let service = EnrollmentService()
+        defer { _ = service.stop() }
+        let url = try service.start(mac:host.publicKey)
+        let clock: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970*1000) }
+        let enroll = try EnrollmentClient(endpoint:url,signer:host.signer,target:host.target,
+            nowMs:clock,testLoopbackPort:UInt16(url.port!))
+        let ticket = try await enroll.challenge()
+        guard try await !enroll.agree(ticket), try await enroll.poll(ticket) == .pending else { throw Failure.invalid }
+        try writer.write(contentsOf:host.publicKey.x963)
+        try utf(url.absoluteString)
+        try utf(ticket.session)
+        try utf(String(ticket.expiresAtMs))
+        try waitPeer()
+        guard case .route(let route) = try await enroll.poll(ticket) else { throw Failure.invalid }
+        let client = try RendezvousClient(endpoint:url,routeID:route,signer:host.signer,
+            target:host.target,nowMs:clock,testLoopbackPort:UInt16(url.port!))
         let flow = RendezvousFlow(client)
         guard try await flow.poll() == .available else { throw Failure.invalid }
-        try writer.write(contentsOf:host.publicKey.x963)
-        try utf(service.url.absoluteString)
-        try utf(service.routeID)
+        try ready()
         try waitPeer()
         let id = try await flow.waitForIncoming()
         guard try await flow.poll() == .waiting else { throw Failure.invalid }
@@ -58,6 +68,6 @@ import CryptoKit
         try await flow.withdraw()
         java.waitUntilExit()
         guard java.terminationStatus == 0 else { throw Failure.invalid }
-        print("Swift Mac / JVM phone HTTP dial, signed SDP, both hangups and stale offer rejection passed")
+        print("Swift Mac / JVM phone dual-signed enrollment, HTTP dial, signed SDP, both hangups and stale offer rejection passed")
     }
 }

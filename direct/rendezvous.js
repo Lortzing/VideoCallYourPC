@@ -1,8 +1,15 @@
 // Local integration server. The host provisions public keys out of band.
 // Only signed, completed data-channel descriptions cross the HTTP boundary.
+//
+// Two modes:
+//   listenLocal({macKey,now})                 owner binds and revokes routes directly
+//   listenLocal({macKey,now,enrollOnly:true}) no bind/replace/revoke; a route exists only
+//                                             after a signed two-sided enrollment, and the
+//                                             owner revokes by phone key (revokePhone)
 import {createServer} from 'node:http'
 import {randomBytes} from 'node:crypto'
 import {macDirectory} from './presence.js'
+import {enrollment} from './enrollment.js'
 import {hasDuplicateKeys,pairedVerifier} from './signed-session.js'
 
 const limit=180224
@@ -102,7 +109,8 @@ function mailbox(peer,verify){
  return {dispatch,sweep}
 }
 
-export async function listenLocal({macKey,now=Date.now}){
+export async function listenLocal({macKey,now=Date.now,enrollOnly=false}){
+ requireValid(typeof enrollOnly==='boolean')
  const mac=Buffer.from(macKey)
  const directory=macDirectory({macKey:mac,now})
  const routes=new Map()
@@ -132,6 +140,19 @@ export async function listenLocal({macKey,now=Date.now}){
   routes.delete(id)
   return directory.revoke(item.phone)
  }
+ // Enrollment bind: the route currently registered for this phone must still
+ // be the one the enrollment round started from (or none at all). The check
+ // and the replacement run in one synchronous step, so a route that changed
+ // in between can never be overwritten. The replacement itself is the same
+ // bind the owner mode uses: it drops the phone's old routes and rebuilds the
+ // directory entry, which closes the previous presence generation.
+ function bindPair(phoneKey,previousRoute){
+  const current=[]
+  for(const [id,item] of routes)if(item.phone.equals(phoneKey))current.push(id)
+  requireValid(previousRoute===null?current.length===0:current.length===1&&current[0]===previousRoute)
+  return bind(phoneKey)
+ }
+ const enroll=enrollOnly?enrollment({macKey:mac,now,bind:bindPair,revoke}):null
  const server=createServer({maxHeaderSize:4096,requestTimeout:5000,headersTimeout:5000,
                             connectionsCheckingInterval:1000},async(req,res)=>{
   function reply(status,data){
@@ -147,11 +168,25 @@ export async function listenLocal({macKey,now=Date.now}){
    const raw=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))
    const data=JSON.parse(raw)
    requireValid(!hasDuplicateKeys(raw))
+   // Enrollment exists only in enrollOnly mode and only as these three strict
+   // requests. A challenge carries no route and reveals nothing but itself.
+   if(enrollOnly&&Object.hasOwn(data,'op')){
+    requireValid(data!==null&&typeof data==='object'&&!Array.isArray(data)&&
+     Object.getPrototypeOf(data)===Object.prototype)
+    if(data.op==='enroll-challenge'){
+     fields(data,['op','phoneKey'])
+     return reply(200,enroll.challenge(bytes(data.phoneKey,65)))
+    }
+    requireValid(data.op==='enroll-agree'||data.op==='enroll-poll')
+    fields(data,['op','packet'])
+    const envelope=unpack(data.packet)
+    return reply(200,data.op==='enroll-agree'?enroll.agree(envelope):enroll.poll(envelope))
+   }
    const item=routes.get(data.id)
    requireValid(item)
    reply(200,item.dispatch(data))
   }catch(error){
-   const code=['busy','offline','too-many-challenges'].includes(error.code)?error.code:'rejected'
+   const code=['busy','offline','too-many-challenges','too-many-pairs'].includes(error.code)?error.code:'rejected'
    reply(400,{error:code})
   }
  })
@@ -161,11 +196,16 @@ export async function listenLocal({macKey,now=Date.now}){
   server.listen(0,'127.0.0.1',resolve)
  })
  const timer=setInterval(()=>{for(const item of routes.values())item.sweep()},1000)
- return {bind,replace,revoke,url:'http://127.0.0.1:'+server.address().port+'/v1',async close(){
+ const url='http://127.0.0.1:'+server.address().port+'/v1'
+ async function close(){
   stopped=true
   clearInterval(timer)
   routes.clear()
   directory.revokeAll()
   await new Promise(resolve=>{server.close(resolve);server.closeAllConnections()})
- }}
+ }
+ // Owner revocation by phone key. Returns false when the phone has no
+ // registration; throws a fixed error when the route could not be discarded.
+ if(enrollOnly)return {url,revokePhone:phoneKey=>enroll.revoke(phoneKey),close}
+ return {bind,replace,revoke,url,close}
 }

@@ -6,7 +6,7 @@ import java.util.Arrays;
 
 // N03 已配对设备在线登记和呼叫：手机侧原生签名入口（内存信令试验，不触网、不落盘）。
 //
-// 入口只签两种手机操作：lookup 和 dial。调用方先显式固定三样东西：本机公钥、
+// 在线登记入口只签两种手机操作：lookup 和 dial。调用方先显式固定三样东西：本机公钥、
 // 已选对端的指纹与 65 字节公钥、配对时间 pairedAtMs。每次签名都重新读取本机密钥
 // 并从可信记录重新核对：四者必须与固定值逐项相等，记录未撤销、写入代数未变；
 // 本机密钥只读取、不创建。
@@ -15,6 +15,11 @@ import java.util.Arrays;
 // 挑战 session 是 32 个随机字节的小写十六进制（64 个字符），expiresAt 必须在
 // [now, now + 15000ms] 之内；时钟可注入，时钟回退到配对时间之前视为异常。
 // 信封只含 vcdirect/1 的六个字段；错误只含固定种类和固定阶段，不含任何输入内容。
+//
+// 路由登记入口（signEnrollment）只签 agree 和 poll 两种动作，沿用同一个信封、同一套
+// 目标、可信记录和写入代数核对；message 是精确 ASCII 字节 "vcdirect-enroll/1/" 加动作名。
+// 两个域的消息互不相等：登记签名不能满足在线登记或描述检查，反之亦然。
+// 入口不接受任意字节：message 只能由枚举动作生成。
 // Java 8 语法，兼容 Android API 26；不依赖 android.*，可在普通 JVM 上测试。
 
 /** 签名入口错误种类。 */
@@ -84,6 +89,10 @@ public final class Presence {
     public static final String MESSAGE_PREFIX = "vcdirect-presence/1/";
     /** 挑战有效期：签发后 15000 毫秒。 */
     public static final long CHALLENGE_TTL_MS = 15000L;
+    /** 路由登记域，与 direct/enrollment.js 的 ENROLL_DOMAIN 一致。 */
+    public static final String ENROLL_DOMAIN = "vcdirect-enroll/1";
+    /** 登记挑战的最长有效期：15000 毫秒，与 direct/enrollment.js 的 ENROLL_TTL_MS 一致。 */
+    public static final long ENROLL_TTL_MS = 15000L;
     /** 挑战字节数：32 个随机字节，小写十六进制后为 64 个字符。 */
     public static final int CHALLENGE_BYTES = 32;
     /** 指纹和挑战的十六进制字符数。 */
@@ -143,6 +152,22 @@ public final class Presence {
 
         public Role role() {
             return role;
+        }
+    }
+
+    /** 路由登记动作。手机只签 agree 和 poll；与 direct/enrollment.js 的 ACTIONS 一致。 */
+    public enum EnrollAction {
+        AGREE("agree"),
+        POLL("poll");
+
+        private final String wire;
+
+        EnrollAction(String wire) {
+            this.wire = wire;
+        }
+
+        public String wire() {
+            return wire;
         }
     }
 
@@ -257,6 +282,12 @@ public final class Presence {
         return (MESSAGE_PREFIX + operation.wire()).getBytes(StandardCharsets.US_ASCII);
     }
 
+    /** 登记动作对应的精确 message 字节；动作为空时返回 null。 */
+    public static byte[] enrollMessage(EnrollAction action) {
+        if (action == null) return null;
+        return (ENROLL_DOMAIN + "/" + action.wire()).getBytes(StandardCharsets.US_ASCII);
+    }
+
     /**
      * 显式固定一个目标：期望的本机公钥、已选对端的指纹（64 位小写十六进制）、对端 65 字节 X9.63 公钥
      * 和 pairedAtMs。本机密钥只读取、不创建，读取到的公钥必须等于期望的本机公钥，且不得与对端公钥相同；
@@ -319,6 +350,40 @@ public final class Presence {
         if (operation.role() != Role.PHONE) {
             throw PresenceException.of(PresenceError.FORBIDDEN_OPERATION, "operation");
         }
+        return signMessage(localKey, peers, target, message(operation), session, expiresAt, clock,
+            CHALLENGE_TTL_MS);
+    }
+
+    /** 用系统时钟签一个登记动作。 */
+    public static Envelope signEnrollment(DeviceKey localKey, TrustedPeers peers, Target target,
+                                          EnrollAction action, String session, long expiresAt)
+            throws PresenceException {
+        return signEnrollment(localKey, peers, target, action, session, expiresAt, SYSTEM_CLOCK);
+    }
+
+    /**
+     * 为一次路由登记动作签发信封。核对顺序与在线登记相同：参数格式 → 本机已有密钥 → 时钟与时限 →
+     * 重新核对可信记录与写入代数 → 签名 → 用本机公钥自验。message 只能是
+     * "vcdirect-enroll/1/" 加动作名，期限不得超过 ENROLL_TTL_MS。任何一步失败都不产生信封。
+     */
+    public static Envelope signEnrollment(DeviceKey localKey, TrustedPeers peers, Target target,
+                                          EnrollAction action, String session, long expiresAt, Clock clock)
+            throws PresenceException {
+        if (localKey == null || peers == null || target == null || clock == null) {
+            throw PresenceException.of(PresenceError.INVALID_REQUEST, "enroll");
+        }
+        if (action == null) throw PresenceException.of(PresenceError.INVALID_REQUEST, "enroll-action");
+        return signMessage(localKey, peers, target, enrollMessage(action), session, expiresAt, clock,
+            ENROLL_TTL_MS);
+    }
+
+    /** 两个入口共用的签名流程：message 由调用方从枚举生成，ttlMs 是该域的期限上限。 */
+    private static Envelope signMessage(DeviceKey localKey, TrustedPeers peers, Target target, byte[] message,
+                                        String session, long expiresAt, Clock clock, long ttlMs)
+            throws PresenceException {
+        if (localKey == null || peers == null || target == null || clock == null || message == null) {
+            throw PresenceException.of(PresenceError.INVALID_REQUEST, "sign");
+        }
         requireHex(session, "session");
 
         // 只读取本机已有密钥；缺失、歧义或读取失败都拒绝，不创建。
@@ -328,7 +393,7 @@ public final class Presence {
         long now = clock.nowMs();
         if (now < 0 || now > MAX_TIME_MS) throw PresenceException.of(PresenceError.CLOCK, "clock");
         if (target.pairedAtMs > now) throw PresenceException.of(PresenceError.CLOCK, "clock");
-        if (expiresAt <= now || expiresAt - now > CHALLENGE_TTL_MS) {
+        if (expiresAt <= now || expiresAt - now > ttlMs) {
             throw PresenceException.of(PresenceError.EXPIRED, "expiry");
         }
 
@@ -345,7 +410,6 @@ public final class Presence {
             throw PresenceException.of(PresenceError.INVALID_REQUEST, "target-key");
         }
 
-        byte[] message = message(operation);
         byte[] input;
         try {
             input = SignalInput.encode(mac, phone, session, expiresAt, message);

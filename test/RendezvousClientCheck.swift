@@ -10,7 +10,7 @@ import os
 // 编译：
 //   swiftc -parse-as-library native/{DeviceKey,TrustedPeers,SignalInput,DirectICE,Presence,SignedDescription,RendezvousClient,RendezvousFlow}.swift \
 //     test/RendezvousClientCheck.swift -o .local/rtc/dial-swift/check
-// 运行（项目根目录）：.local/rtc/dial-swift/check
+// 运行（项目根目录）：.local/rtc/dial-swift/check；加 --offline 只跑注入替身部分（含已配对路由登记），不监听端口。
 
 #if !RTC_LOOP
 @main
@@ -215,6 +215,143 @@ struct RendezvousClientCheck {
         return number
     }
 
+    static func enrollmentStub(_ side: Side, _ transport: any RendezvousTransport, nowMs: Int64 = now,
+                               timeout: TimeInterval = 5) throws -> EnrollmentClient {
+        try EnrollmentClient(endpoint: endpoint, signer: side.signer, target: side.target, nowMs: { nowMs },
+                             timeoutSeconds: timeout, testLoopbackPort: 54321, transport: transport)
+    }
+
+    static func enrollTicket(_ session: String? = nil,
+                             expiresAt: Int64 = now + EnrollmentRules.challengeLifetimeMs) -> String {
+        "{\"session\":\"\(session ?? hexSession(9))\",\"expiresAt\":\(expiresAt)}"
+    }
+
+    static func enrollmentError(_ label: String, _ expected: RendezvousError,
+                                _ body: () async throws -> Void) async {
+        do {
+            try await body()
+            check(false, "\(label): expected \(expected), nothing thrown")
+        } catch let error as RendezvousError {
+            check(error == expected, "\(label): expected \(expected), got \(error)")
+        } catch {
+            check(false, "\(label): unexpected error")
+        }
+    }
+
+    /// direct/enrollment.js 的内存替身：同样的签名核对、挑战、同意、轮询和路由分配规则。
+    /// 请求体只接受 {"op":"enroll-challenge","phoneKey":...} 和 {"op":"enroll-agree|enroll-poll","packet":...}。
+    final class MemoryEnrollment: RendezvousTransport, @unchecked Sendable {
+        struct Rejected: Error { let code: String }
+        struct Round {
+            let phone: DeviceKeyPublic
+            let expiresAt: Int64
+            var agreed: Set<PresenceRole> = []
+            var route: String?
+        }
+
+        let mac: DeviceKeyPublic
+        let now: @Sendable () -> Int64
+        private let lock = NSLock()
+        private var rounds: [String: Round] = [:]
+        private var enrolled: [Data: String] = [:]
+        private var counter: UInt64 = 0
+
+        init(mac: DeviceKeyPublic, now: @escaping @Sendable () -> Int64) {
+            self.mac = mac
+            self.now = now
+        }
+
+        func send(_ request: URLRequest) async throws -> RendezvousHTTPResponse {
+            let body = request.httpBody ?? Data()
+            return lock.withLock {
+                do {
+                    return RendezvousHTTPResponse(status: 200, contentType: "application/json",
+                                                  body: try dispatch(body))
+                } catch let error as Rejected {
+                    // 与 direct/rendezvous.js 相同：只有这三个错误码原样返回，其余一律 rejected。
+                    let code = ["busy", "offline", "too-many-challenges"].contains(error.code) ? error.code : "rejected"
+                    return RendezvousHTTPResponse(status: 400, contentType: "application/json",
+                                                  body: Data("{\"error\":\"\(code)\"}".utf8))
+                } catch {
+                    return RendezvousHTTPResponse(status: 400, contentType: "application/json",
+                                                  body: Data("{\"error\":\"rejected\"}".utf8))
+                }
+            }
+        }
+
+        private func token() -> String {
+            counter += 1
+            var bytes = [UInt8](repeating: 0, count: 32)
+            withUnsafeBytes(of: counter.bigEndian) { raw in
+                for index in 0..<8 { bytes[31 - index] = raw[index] }
+            }
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+
+        private func dispatch(_ body: Data) throws -> Data {
+            guard case .object(let fields)? = RendezvousJSONParser.parse(body),
+                  case .string(let op)? = fields["op"] else { throw Rejected(code: "rejected") }
+            let time = now()
+            switch op {
+            case "enroll-challenge":
+                guard fields.count == 2, case .string(let text)? = fields["phoneKey"],
+                      let key = Data(base64Encoded: text), key.base64EncodedString() == text,
+                      let phone = DeviceKeyPublic(x963: key), phone != mac
+                else { throw Rejected(code: "rejected") }
+                let session = token()
+                let expiresAt = time + 15_000
+                rounds[session] = Round(phone: phone, expiresAt: expiresAt)
+                return Data("{\"session\":\"\(session)\",\"expiresAt\":\(expiresAt)}".utf8)
+            case "enroll-agree", "enroll-poll":
+                guard fields.count == 2, let packet = RendezvousClientCheck.object(fields["packet"]), packet.count == 6,
+                      RendezvousClientCheck.string(packet["protocol"]) == "vcdirect/1",
+                      let roleText = RendezvousClientCheck.string(packet["role"]),
+                      let role = PresenceRole(rawValue: roleText),
+                      let session = RendezvousClientCheck.string(packet["session"]),
+                      PresenceRules.isValidSession(session),
+                      let expiresAt = RendezvousClientCheck.integer(packet["expiresAt"]), expiresAt >= 0,
+                      let signatureText = RendezvousClientCheck.string(packet["signature"]),
+                      let signature = Data(base64Encoded: signatureText),
+                      signature.base64EncodedString() == signatureText, (8...72).contains(signature.count),
+                      let messageText = RendezvousClientCheck.string(packet["message"]),
+                      let message = Data(base64Encoded: messageText),
+                      message.base64EncodedString() == messageText, (1...131_072).contains(message.count)
+                else { throw Rejected(code: "rejected") }
+                guard expiresAt > time else { throw Rejected(code: "expired") }
+                guard var round = rounds[session] else { throw Rejected(code: "unknown-challenge") }
+                guard expiresAt == round.expiresAt else { throw Rejected(code: "challenge-mismatch") }
+                guard let input = try? SignalInput.encode(role: role.signalRole, mac: mac, phone: round.phone,
+                                                          session: session, expiresAt: UInt64(expiresAt), message: message),
+                      (role == .mac ? mac : round.phone).verify(signature, for: input)
+                else { throw Rejected(code: "bad-signature") }
+                let action = EnrollmentRules.Action.allCases.first { EnrollmentRules.message(for: $0) == message }
+                guard action?.rawValue == (op == "enroll-agree" ? "agree" : "poll") else {
+                    throw Rejected(code: "unknown-action")
+                }
+                if op == "enroll-poll" {
+                    guard round.agreed.contains(role) else { throw Rejected(code: "not-agreed") }
+                    guard let route = round.route else { return Data("{\"pending\":true}".utf8) }
+                    return Data("{\"route\":\"\(route)\"}".utf8)
+                }
+                guard !round.agreed.contains(role) else { throw Rejected(code: "replay") }
+                round.agreed.insert(role)
+                guard round.agreed.count == 2 else {
+                    rounds[session] = round
+                    return Data("{\"agreed\":true,\"complete\":false}".utf8)
+                }
+                let route = token()
+                round.route = route
+                enrolled[round.phone.fingerprint] = route
+                // 这一对的其他轮次全部作废，包括之前完成的那一轮。
+                rounds = rounds.filter { $0.value.phone != round.phone }
+                rounds[session] = round
+                return Data("{\"agreed\":true,\"complete\":true}".utf8)
+            default:
+                throw Rejected(code: "rejected")
+            }
+        }
+    }
+
     // MARK: 入口
 
     static func main() async {
@@ -226,11 +363,345 @@ struct RendezvousClientCheck {
         configurationChecks()
         await stubChecks()
         await lateResponseChecks()
-        await loopbackChecks()
-        await serviceChecks()
+        await enrollmentChecks()
+        // --offline 只跑注入替身部分：不监听端口，不启动服务。
+        if !CommandLine.arguments.contains("--offline") {
+            await loopbackChecks()
+            await serviceChecks()
+        }
         let (passed, failed) = tally.counts
         print("rendezvous client checks: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
+    }
+
+    // MARK: 五、已配对路由登记（不依赖 route，只用注入替身）
+
+    static func enrollmentChecks() async {
+        guard let pair = ok("enroll pair", { try makePair() }) else { return }
+        let mac = pair.mac
+        let phone = pair.phone
+        let issued = EnrollmentChallenge(session: hexSession(9),
+                                         expiresAtMs: now + EnrollmentRules.challengeLifetimeMs)
+
+        // 构造：HTTPS 规则、目标和超时与现有客户端相同，不需要 route。
+        func accepts(_ text: String, port: UInt16?, target: RendezvousTarget = mac.target,
+                     timeout: TimeInterval = 5) -> Bool {
+            guard let url = URL(string: text) else { return false }
+            return (try? EnrollmentClient(endpoint: url, signer: mac.signer, target: target, nowMs: { now },
+                                          timeoutSeconds: timeout, testLoopbackPort: port)) != nil
+        }
+        check(accepts("https://signal.example/v1", port: nil), "enroll: https endpoint accepted")
+        check(accepts("http://127.0.0.1:54321/v1", port: 54321), "enroll: exact loopback test endpoint accepted")
+        check(!accepts("http://127.0.0.1:54321/v1", port: nil), "enroll: http without test port rejected")
+        check(!accepts("http://127.0.0.1:54321/v1", port: 54322), "enroll: http with another test port rejected")
+        check(!accepts("http://127.0.0.1:54321/v2", port: 54321), "enroll: http other path rejected")
+        check(!accepts("https://signal.example/v2", port: nil), "enroll: https other path rejected")
+        check(!accepts("https://signal.example/v1", port: nil,
+                       target: RendezvousTarget(peerID: "", peerFingerprint: mac.target.peerFingerprint,
+                                                pairedAtMs: pairedAt)), "enroll: empty peer id rejected")
+        check(!accepts("https://signal.example/v1", port: nil,
+                       target: RendezvousTarget(peerID: "phone-1", peerFingerprint: Data(repeating: 1, count: 31),
+                                                pairedAtMs: pairedAt)), "enroll: short fingerprint rejected")
+        check(!accepts("https://signal.example/v1", port: nil,
+                       target: RendezvousTarget(peerID: "phone-1", peerFingerprint: mac.target.peerFingerprint,
+                                                pairedAtMs: -1)), "enroll: invalid paired time rejected")
+        check(!accepts("https://signal.example/v1", port: nil, timeout: 0), "enroll: zero timeout rejected")
+        check(!accepts("https://signal.example/v1", port: nil, timeout: 31), "enroll: long timeout rejected")
+        check(!accepts("https://signal.example/v1", port: nil, timeout: .nan), "enroll: non-finite timeout rejected")
+
+        // Mac 申请挑战：请求体只有 op 和已固定手机公钥的标准 base64，没有路由 id。
+        do {
+            let stub = StubTransport([enrollTicket(issued.session, expiresAt: issued.expiresAtMs)])
+            let client = try enrollmentStub(mac, stub)
+            let challenge = try await client.challenge()
+            check(challenge == issued, "enroll: challenge parsed")
+            check(stub.requests.count == 1, "enroll: one challenge request")
+            if let request = stub.requests.first {
+                check(request.url == endpoint && request.httpMethod == "POST", "enroll: challenge request target")
+                check(request.value(forHTTPHeaderField: "Content-Type") == "application/json"
+                        && request.value(forHTTPHeaderField: "Cache-Control") == "no-store",
+                      "enroll: challenge request headers")
+                let expected = "{\"op\":\"enroll-challenge\",\"phoneKey\":\""
+                    + phone.publicKey.x963.base64EncodedString() + "\"}"
+                check(request.httpBody == Data(expected.utf8), "enroll: challenge body is exact")
+            }
+        } catch {
+            check(false, "enroll: challenge unexpected error")
+        }
+
+        // 同一 endpoint 下的现有客户端可以给出登记客户端，行为相同。
+        do {
+            let stub = StubTransport([enrollTicket(issued.session, expiresAt: issued.expiresAtMs)])
+            let client = try stubClient(mac, stub).enrollment()
+            check(try await client.challenge() == issued, "enroll: client from rendezvous client")
+            let fields = RendezvousClientCheck.object(RendezvousJSONParser.parse(stub.requests.first?.httpBody ?? Data()))
+            check(fields?.count == 2 && fields?["id"] == nil, "enroll: no route id in body")
+        } catch {
+            check(false, "enroll: client from rendezvous client unexpected error")
+        }
+
+        // 挑战响应严格解析。
+        let badChallenges: [(String, String)] = [
+            ("extra field", "{\"session\":\"\(issued.session)\",\"expiresAt\":\(issued.expiresAtMs),\"role\":\"mac\"}"),
+            ("missing expiresAt", "{\"session\":\"\(issued.session)\"}"),
+            ("missing session", "{\"expiresAt\":\(issued.expiresAtMs)}"),
+            ("short session", enrollTicket(String(issued.session.dropLast()))),
+            ("uppercase session", enrollTicket(issued.session.uppercased())),
+            ("expiresAt string", "{\"session\":\"\(issued.session)\",\"expiresAt\":\"\(issued.expiresAtMs)\"}"),
+            ("expiresAt fraction", "{\"session\":\"\(issued.session)\",\"expiresAt\":1.5}"),
+            ("expiresAt exponent", "{\"session\":\"\(issued.session)\",\"expiresAt\":1e3}"),
+            ("array", "[]"),
+            ("null", "null"),
+            ("trailing", enrollTicket() + "x"),
+            ("duplicate key", "{\"session\":\"\(issued.session)\",\"session\":\"\(issued.session)\","
+                + "\"expiresAt\":\(issued.expiresAtMs)}"),
+        ]
+        for (label, text) in badChallenges {
+            let stub = StubTransport([text])
+            guard let client = ok("enroll: client", { try enrollmentStub(mac, stub) }) else { return }
+            await enrollmentError("enroll: challenge \(label)", .malformedResponse) { _ = try await client.challenge() }
+        }
+        let badReplies: [(String, RendezvousHTTPResponse, RendezvousError)] = [
+            ("status 201", StubTransport.reply(201, "application/json", enrollTicket()), .malformedResponse),
+            ("status 500", StubTransport.reply(500, "application/json", enrollTicket()), .malformedResponse),
+            ("status 302", StubTransport.reply(302, "application/json", enrollTicket()), .malformedResponse),
+            ("text/html", StubTransport.reply(200, "text/html", enrollTicket()), .malformedResponse),
+            ("missing content type", StubTransport.reply(200, nil, enrollTicket()), .malformedResponse),
+            ("unknown 400 code", StubTransport.reply(400, "application/json", "{\"error\":\"unknown-challenge\"}"),
+             .malformedResponse),
+            ("400 with two fields", StubTransport.reply(400, "application/json", "{\"error\":\"rejected\",\"x\":1}"),
+             .malformedResponse),
+            ("rejected", StubTransport.reply(400, "application/json", "{\"error\":\"rejected\"}"), .rejected),
+            ("too many challenges", StubTransport.reply(400, "application/json", "{\"error\":\"too-many-challenges\"}"),
+             .tooManyChallenges),
+            ("expires now", StubTransport.reply(200, "application/json", enrollTicket(issued.session, expiresAt: now)),
+             .challengeExpired),
+            ("already expired", StubTransport.reply(200, "application/json",
+                                                     enrollTicket(issued.session, expiresAt: now - 1)), .challengeExpired),
+            ("lifetime too long", StubTransport.reply(200, "application/json",
+                                                      enrollTicket(issued.session, expiresAt: now + 15_001)), .clockAnomaly),
+        ]
+        for (label, reply, expected) in badReplies {
+            let stub = StubTransport([reply])
+            guard let client = ok("enroll: client", { try enrollmentStub(mac, stub) }) else { return }
+            await enrollmentError("enroll: challenge \(label)", expected) { _ = try await client.challenge() }
+        }
+        let outage = StubTransport([RendezvousHTTPResponse]())
+        if let client = ok("enroll: client", { try enrollmentStub(mac, outage) }) {
+            await enrollmentError("enroll: challenge transport failure", .transport) { _ = try await client.challenge() }
+        }
+
+        // 手机不能申请挑战：拒绝发生在任何请求之前。
+        let phoneStub = StubTransport([enrollTicket()])
+        if let phoneClient = ok("enroll: client", { try enrollmentStub(phone, phoneStub) }) {
+            await enrollmentError("enroll: phone cannot request a challenge", .notAllowed) {
+                _ = try await phoneClient.challenge()
+            }
+            check(phoneStub.requests.isEmpty, "enroll: refused before any request")
+        }
+
+        // 两端签署 agree 和 poll：请求体只有 op 和六字段信封，消息是精确的 ASCII。
+        func packetCheck(_ label: String, _ side: Side, _ body: Data?, _ op: String,
+                         _ action: EnrollmentRules.Action) {
+            guard let fields = RendezvousClientCheck.object(RendezvousJSONParser.parse(body ?? Data())) else {
+                check(false, "\(label): body is an object")
+                return
+            }
+            check(fields.count == 2 && RendezvousClientCheck.string(fields["op"]) == op && fields["id"] == nil,
+                  "\(label): body fields")
+            guard let packet = RendezvousClientCheck.object(fields["packet"]) else {
+                check(false, "\(label): packet is an object")
+                return
+            }
+            check(packet.count == 6 && RendezvousClientCheck.string(packet["protocol"]) == "vcdirect/1"
+                    && RendezvousClientCheck.string(packet["role"]) == side.role.rawValue
+                    && RendezvousClientCheck.string(packet["session"]) == issued.session
+                    && RendezvousClientCheck.integer(packet["expiresAt"]) == issued.expiresAtMs,
+                  "\(label): packet fields")
+            let message = RendezvousClientCheck.string(packet["message"]).flatMap { Data(base64Encoded: $0) }
+            check(message == EnrollmentRules.message(for: action), "\(label): exact message")
+            let signature = RendezvousClientCheck.string(packet["signature"]).flatMap { Data(base64Encoded: $0) }
+            let input = try? SignalInput.encode(role: side.role.signalRole, mac: mac.publicKey, phone: phone.publicKey,
+                                                session: issued.session, expiresAt: UInt64(issued.expiresAtMs),
+                                                message: EnrollmentRules.message(for: action))
+            let own = side.role == .mac ? mac.publicKey : phone.publicKey
+            let other = side.role == .mac ? phone.publicKey : mac.publicKey
+            check(signature != nil && input != nil && own.verify(signature!, for: input!),
+                  "\(label): signature verifies with the signer key")
+            check(signature != nil && input != nil && !other.verify(signature!, for: input!),
+                  "\(label): the other key does not verify")
+        }
+
+        for (side, other) in [(mac, phone), (phone, mac)] {
+            for (label, text, expected) in [("incomplete", "{\"agreed\":true,\"complete\":false}", false),
+                                             ("complete", "{\"agreed\":true,\"complete\":true}", true)] {
+                let stub = StubTransport([text])
+                guard let client = ok("enroll: client", { try enrollmentStub(side, stub) }) else { return }
+                do {
+                    let complete = try await client.agree(issued)
+                    let name = "\(side.role) agree \(label)"
+                    check(complete == expected, "\(name): result")
+                    check(stub.requests.count == 1, "\(name): one request")
+                    packetCheck(name, side, stub.requests.first?.httpBody, "enroll-agree", .agree)
+                } catch {
+                    check(false, "\(side.role) agree \(label): unexpected error")
+                }
+            }
+            let route = hexSession(21)
+            for (label, text, expected) in [("pending", "{\"pending\":true}", EnrollmentPoll.pending),
+                                             ("route", "{\"route\":\"\(route)\"}", EnrollmentPoll.route(route))] {
+                let stub = StubTransport([text])
+                guard let client = ok("enroll: client", { try enrollmentStub(side, stub) }) else { return }
+                do {
+                    let result = try await client.poll(issued)
+                    let name = "\(side.role) poll \(label)"
+                    check(result == expected, "\(name): result")
+                    check(stub.requests.count == 1, "\(name): one request")
+                    packetCheck(name, side, stub.requests.first?.httpBody, "enroll-poll", .poll)
+                    _ = other
+                } catch {
+                    check(false, "\(side.role) poll \(label): unexpected error")
+                }
+            }
+        }
+
+        // 同意和查询的响应严格解析。
+        let route = hexSession(21)
+        let badAgreements: [(String, String)] = [
+            ("agreed false", "{\"agreed\":false,\"complete\":true}"),
+            ("missing complete", "{\"agreed\":true}"),
+            ("complete number", "{\"agreed\":true,\"complete\":1}"),
+            ("complete null", "{\"agreed\":true,\"complete\":null}"),
+            ("extra field", "{\"agreed\":true,\"complete\":true,\"route\":\"\(route)\"}"),
+            ("agreed string", "{\"agreed\":\"true\",\"complete\":true}"),
+            ("empty", "{}"),
+            ("array", "[]"),
+        ]
+        for (label, text) in badAgreements {
+            let stub = StubTransport([text])
+            guard let client = ok("enroll: client", { try enrollmentStub(mac, stub) }) else { return }
+            await enrollmentError("enroll: agree \(label)", .malformedResponse) { _ = try await client.agree(issued) }
+        }
+        let badPolls: [(String, String)] = [
+            ("pending false", "{\"pending\":false}"),
+            ("pending with route", "{\"pending\":true,\"route\":\"\(route)\"}"),
+            ("route with pending", "{\"route\":\"\(route)\",\"pending\":true}"),
+            ("uppercase route", "{\"route\":\"\(route.uppercased())\"}"),
+            ("short route", "{\"route\":\"\(route.dropLast())\"}"),
+            ("route number", "{\"route\":123}"),
+            ("route null", "{\"route\":null}"),
+            ("empty", "{}"),
+            ("accepted", "{\"accepted\":true}"),
+            ("online", status()),
+        ]
+        for (label, text) in badPolls {
+            let stub = StubTransport([text])
+            guard let client = ok("enroll: client", { try enrollmentStub(phone, stub) }) else { return }
+            await enrollmentError("enroll: poll \(label)", .malformedResponse) { _ = try await client.poll(issued) }
+        }
+
+        // 签名之前先核对挑战和可信记录；不通过时不发任何请求。
+        let badChallengesForSigning: [(String, EnrollmentChallenge, RendezvousError)] = [
+            ("expires now", EnrollmentChallenge(session: issued.session, expiresAtMs: now), .challengeExpired),
+            ("already expired", EnrollmentChallenge(session: issued.session, expiresAtMs: now - 1), .challengeExpired),
+            ("lifetime too long", EnrollmentChallenge(session: issued.session, expiresAtMs: now + 15_001), .clockAnomaly),
+            ("bad session", EnrollmentChallenge(session: "abc", expiresAtMs: issued.expiresAtMs), .invalidRequest),
+            ("empty session", EnrollmentChallenge(session: "", expiresAtMs: issued.expiresAtMs), .invalidRequest),
+        ]
+        for (label, challenge, expected) in badChallengesForSigning {
+            for (name, agree) in [("agree", true), ("poll", false)] {
+                let stub = StubTransport(["{}"])
+                guard let client = ok("enroll: client", { try enrollmentStub(mac, stub) }) else { return }
+                await enrollmentError("enroll: \(name) \(label)", expected) {
+                    if agree { _ = try await client.agree(challenge) } else { _ = try await client.poll(challenge) }
+                }
+                check(stub.requests.isEmpty, "enroll: \(name) \(label) sends nothing")
+            }
+        }
+        do {
+            let revoked = try makeSide(role: .mac, key: mac.key, peerID: mac.peerID, peerKey: mac.peerKey,
+                                       pairedAtMs: pairedAt)
+            try revoked.peers.revoke(peerID: mac.peerID, atMs: now - 1)
+            let stub = StubTransport(["{}"])
+            let client = try enrollmentStub(revoked, stub)
+            await enrollmentError("enroll: revoked peer challenge", .presence(.peerRevoked)) {
+                _ = try await client.challenge()
+            }
+            await enrollmentError("enroll: revoked peer agree", .presence(.peerRevoked)) {
+                _ = try await client.agree(issued)
+            }
+            await enrollmentError("enroll: revoked peer poll", .presence(.peerRevoked)) {
+                _ = try await client.poll(issued)
+            }
+            check(stub.requests.isEmpty, "enroll: revoked peer sends nothing")
+
+            let stale = StubTransport(["{}"])
+            let staleClient = try EnrollmentClient(
+                endpoint: endpoint, signer: mac.signer,
+                target: RendezvousTarget(peerID: mac.peerID, peerFingerprint: mac.peerKey.fingerprint,
+                                         pairedAtMs: pairedAt + 1),
+                nowMs: { now }, timeoutSeconds: 5, testLoopbackPort: 54321, transport: stale)
+            await enrollmentError("enroll: previous generation", .presence(.pairingChanged)) {
+                _ = try await staleClient.agree(issued)
+            }
+            check(stale.requests.isEmpty, "enroll: previous generation sends nothing")
+        } catch {
+            check(false, "enroll: trust setup")
+        }
+
+        // 两端完整一轮：Mac 申请挑战，挑战经配对通道交给手机，两端各自签名同意，再各自查询。
+        do {
+            let service = MemoryEnrollment(mac: mac.publicKey, now: { now })
+            let macClient = try enrollmentStub(mac, service)
+            let phoneClient = try enrollmentStub(phone, service)
+            let challenge = try await macClient.challenge()
+            check(challenge.expiresAtMs == now + 15_000, "enroll round: challenge lifetime")
+            let phoneFirst = try await phoneClient.agree(challenge)
+            check(phoneFirst == false, "enroll round: phone agreed first")
+            let early = try await phoneClient.poll(challenge)
+            check(early == .pending, "enroll round: pending before both agree")
+            let macSecond = try await macClient.agree(challenge)
+            check(macSecond == true, "enroll round: both agreed")
+            let viaMac = try await macClient.poll(challenge)
+            let viaPhone = try await phoneClient.poll(challenge)
+            check(viaMac == viaPhone, "enroll round: both sides read the same route")
+            if case .route(let enrolled) = viaMac {
+                check(PresenceRules.isValidSession(enrolled), "enroll round: route is 64 lowercase hex")
+            } else {
+                check(false, "enroll round: route returned")
+            }
+            await enrollmentError("enroll round: replay", .rejected) { _ = try await macClient.agree(challenge) }
+            await enrollmentError("enroll round: unknown challenge", .rejected) {
+                _ = try await macClient.agree(EnrollmentChallenge(session: hexSession(31),
+                                                                   expiresAtMs: now + 15_000))
+            }
+            // 新的一轮顶掉旧路由，旧轮次不能再查询。
+            let second = try await macClient.challenge()
+            _ = try await phoneClient.agree(second)
+            _ = try await macClient.agree(second)
+            let next = try await macClient.poll(second)
+            check(next != viaMac && next != .pending, "enroll round: new route supersedes the old one")
+            await enrollmentError("enroll round: superseded round", .rejected) {
+                _ = try await phoneClient.poll(challenge)
+            }
+            // 登记服务只认登记消息：同一挑战下签名的 presence 消息被拒绝。
+            let presenceMessage = PresenceRules.message(for: .register)
+            let input = try SignalInput.encode(role: .phone, mac: mac.publicKey, phone: phone.publicKey,
+                                               session: second.session, expiresAt: UInt64(second.expiresAtMs),
+                                               message: presenceMessage)
+            let signature = try phone.key.signature(for: input).derRepresentation
+            let packet = packetJSON(role: .phone, session: second.session, expiresAt: second.expiresAtMs,
+                                    message: presenceMessage, signature: signature)
+            var request = URLRequest(url: endpoint)
+            request.httpBody = Data("{\"op\":\"enroll-agree\",\"packet\":\(packet)}".utf8)
+            let reply = try await service.send(request)
+            check(reply.status == 400, "enroll round: presence message is not an enrollment message")
+            // 请求体多出路由 id 也被拒绝。
+            request.httpBody = Data("{\"id\":\"\(route)\",\"op\":\"enroll-agree\",\"packet\":\(packet)}".utf8)
+            check(try await service.send(request).status == 400, "enroll round: route id in body rejected")
+        } catch {
+            check(false, "enroll round: unexpected error")
+        }
     }
 
     // MARK: 一、构造校验

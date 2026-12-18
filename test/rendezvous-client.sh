@@ -11,5 +11,5 @@ javac --release 8 -Xlint:-options -d "$out/classes" \
   android/test/{DeviceKeyCheck,LiveDial,RendezvousClientCheck}.java
 java -Djdk.net.hosts.file=/dev/null -cp "$out/classes" com.lortzing.videocall.RendezvousClientCheck
 swiftc -D RTC_LOOP -parse-as-library native/{DeviceKey,TrustedPeers,SignalInput,DirectICE,Presence,SignedDescription,RendezvousClient,RendezvousFlow}.swift \
-  test/{RendezvousClientCheck,LiveDial}.swift -o "$out/live"
+  test/{RendezvousClientCheck,RTCService,LiveDial}.swift -o "$out/live"
 python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:],check=True,timeout=30)' "$out/live" "$out/classes"
