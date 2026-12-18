@@ -21,6 +21,14 @@ public final class PairingSessionCheck {
                     byte[] digest = DeviceKeyPublic.sha256(code.getBytes(StandardCharsets.US_ASCII));
                     System.out.write(digest,0,digest.length);
                     System.out.flush();
+                    if (args[1].equals("mac-declines")) {
+                        Thread.sleep(5000);
+                        throw new AssertionError("prompt was not cancelled");
+                    }
+                    if (args[1].equals("phone-declines")) {
+                        Thread.sleep(100);
+                        return null;
+                    }
                     return args[1].equals("reject") ? null : code;
                 });
             if (!success) throw new AssertionError();

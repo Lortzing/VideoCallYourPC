@@ -101,10 +101,94 @@ public class InvitationQRTest {
         int[] wide = new int[InvitationQR.DECODE_EDGE + 1];
         Arrays.fill(wide, 0xffffffff);
         rejectImage("qr-edge", new Image(wide, wide.length, 1));
+        pairing(v4, ula, global, secret);
+    }
+
+    /** VCP2 首次配对邀请：与 VC1 严格分开，回环、链路本地、组播一律拒绝。 */
+    private static void pairing(String v4, String ula, String global, String secret) throws Exception {
+        String p4 = "VCP2|192.168.0.1|" + secret;
+        String pula = "VCP2|fd00::2|" + secret;
+        String pglobal = "VCP2|2001:db8::1|" + secret;
+        acceptPairing("pair-canonical-v4", p4, p4);
+        acceptPairing("pair-canonical-ula", pula, pula);
+        acceptPairing("pair-canonical-global", pglobal, pglobal);
+        acceptPairing("pair-canonical-trim", " \n" + p4 + "\n ", p4);
+        acceptPairing("pair-canonical-upper", "VCP2|FD00::2|" + secret, "VCP2|FD00::2|" + secret);
+        rejectPairing("pair-empty", "");
+        rejectPairing("pair-foreign", "not an invitation");
+        rejectPairing("pair-vc1", v4);
+        rejectPairing("pair-version", "VCP3|192.168.0.1|" + secret);
+        rejectPairing("pair-lower", "vcp2|192.168.0.1|" + secret);
+        rejectPairing("pair-short", "VCP2|192.168.0.1");
+        rejectPairing("pair-extra", p4 + "|more");
+        rejectPairing("pair-any-v4", "VCP2|0.0.0.0|" + secret);
+        rejectPairing("pair-loopback", "VCP2|127.0.0.1|" + secret);
+        rejectPairing("pair-loop6", "VCP2|::1|" + secret);
+        rejectPairing("pair-link-v4", "VCP2|169.254.1.1|" + secret);
+        rejectPairing("pair-link-v6", "VCP2|fe80::1|" + secret);
+        rejectPairing("pair-multicast-v4", "VCP2|224.0.0.1|" + secret);
+        rejectPairing("pair-class-e", "VCP2|240.0.0.1|" + secret);
+        rejectPairing("pair-octet", "VCP2|256.1.1.1|" + secret);
+        rejectPairing("pair-leading-zero", "VCP2|192.168.000.1|" + secret);
+        rejectPairing("pair-host", "VCP2|example.com|" + secret);
+        rejectPairing("pair-any-v6", "VCP2|::|" + secret);
+        rejectPairing("pair-multicast-v6", "VCP2|ff02::1|" + secret);
+        rejectPairing("pair-mapped", "VCP2|::ffff:0:0|" + secret);
+        rejectPairing("pair-zone", "VCP2|fd00::2%eth0|" + secret);
+        rejectPairing("pair-v4-tail", "VCP2|2001:db8::1.2.3.4|" + secret);
+        rejectPairing("pair-bad-key", "VCP2|192.168.0.1|@@@@");
+        rejectPairing("pair-short-key", "VCP2|192.168.0.1|" + java.util.Base64.getEncoder().encodeToString(new byte[31]));
+        rejectPairing("pair-long-text", repeat('A', 161));
+        // 两种邀请互不通用：VC1 的规范文本拒绝 VCP2，反之亦然。
+        rejectText("vc1-rejects-vcp2", p4);
+        rejectPairing("vcp2-rejects-vc1", ula);
+        // 相册识别：VCP2 原样通过，VC1 行为不变。
+        roundTrip("pair-qr-v4", p4);
+        roundTrip("pair-qr-ula", pula);
+        roundTrip("pair-qr-global", pglobal);
+        roundTrip("pair-qr-trim", " \n" + p4 + "\n ", p4);
+        roundTrip("pair-qr-vc1", v4);
+        rejectImage("pair-qr-foreign", qr("not an invitation"));
+        rejectImage("pair-qr-version", qr("VCP2|192.168.0.1"));
+        rejectImage("pair-qr-loopback", qr("VCP2|127.0.0.1|" + secret));
+        rejectImage("pair-qr-mixed", beside(qr(v4), qr(p4)));
+        rejectImage("pair-qr-two", beside(qr(p4), qr(pula)));
+        rejectImage("pair-qr-same-twice", beside(qr(p4), qr(p4)));
     }
 
     private static void roundTrip(String label, String text) throws Exception {
-        roundTrip(label, text, text.trim().startsWith("VC1|") ? canonicalOf(text) : text);
+        String trimmed = text.trim();
+        String expected = trimmed.startsWith("VC1|") ? canonicalOf(text)
+            : trimmed.startsWith("VCP2|") ? canonicalPairingOf(text) : text;
+        roundTrip(label, text, expected);
+    }
+
+    private static String canonicalPairingOf(String raw) {
+        try {
+            return InvitationQR.canonicalPairing(raw);
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("canonical-pairing");
+        }
+    }
+
+    private static void acceptPairing(String label, String raw, String expected) {
+        try {
+            String got = InvitationQR.canonicalPairing(raw);
+            if (!expected.equals(got)) throw new AssertionError(label);
+        } catch (java.io.IOException ex) {
+            if (ex.getMessage() != null) throw new AssertionError("leak");
+            throw new AssertionError(label);
+        }
+    }
+
+    private static void rejectPairing(String label, String raw) {
+        try {
+            InvitationQR.canonicalPairing(raw);
+        } catch (java.io.IOException ex) {
+            if (ex.getMessage() != null) throw new AssertionError("leak");
+            return;
+        }
+        throw new AssertionError(label);
     }
 
     private static void roundTrip(String label, String encoded, String expected) throws Exception {

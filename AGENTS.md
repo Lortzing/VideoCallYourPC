@@ -57,3 +57,4 @@
 - Mac 等待来电用 RendezvousFlow.waitForIncoming，双方等待签名描述用 waitForDescription。测试仅用注入时钟与隔离回环，覆盖退避、取消、撤销登记和截止时间。原生交接前核对 UI_REVIEW.md 与 GEMINI_UI_V2.md，演示状态不能直接作为授权。
 - 协商中途失败后对仍有效且可信的当前会话尝试签名挂断，禁止清理旧会话时下线整个路由。用 test/rendezvous-client.sh 覆盖手机取消和 Mac 已发 offer 后中止。
 - 到期回收由 mailbox.sweep → peer.active → tick → session.status 完成。test/rendezvous.js 分别覆盖到期后手机先 lookup 和 Mac 先 register，均不得依赖旧会话主动挂断。
+- 配对控制器回归运行 bash test/pair-controller.sh，Android SDK 仅供编译，运行只用内存替身。test/pair-session.sh 独立验证两端先拒绝时，对方未操作也须两秒内退出，不能残留可信记录。

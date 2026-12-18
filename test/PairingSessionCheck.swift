@@ -12,7 +12,7 @@ import CryptoKit
                 exit(1)
             }
             print("Swift/Swift VCP2 \(address) pair and repair passed")
-            for mode in ["confirm","reject","wrong"] {
+            for mode in ["confirm","reject","wrong","mac-declines","phone-declines"] {
                 do { try await run(address,mode) }
                 catch {
                     print("Swift/JVM VCP2 \(address) \(mode) failed: \(type(of:error))")
@@ -93,6 +93,7 @@ import CryptoKit
             input.fileHandleForWriting.closeFile()
         }
         var matched = false
+        var promptStart: ContinuousClock.Instant?
         let success = mode == "confirm"
         do {
             _ = try await PairingSession.exchange(channel,key:pub,
@@ -100,6 +101,12 @@ import CryptoKit
                 // Out-of-band comparison only. No digest in the protocol.
                 matched = output.fileHandleForReading.readData(ofLength:32) == Data(SHA256.hash(data:Data(code.utf8)))
                 guard matched else { throw Failure.mismatch }
+                promptStart = .now
+                if mode == "mac-declines" { return nil }
+                if mode == "phone-declines" {
+                    try await Task.sleep(for:.seconds(5))
+                    throw Failure.mismatch
+                }
                 if mode == "wrong" { return code == "000000" ? "000001" : "000000" }
                 return code
             }
@@ -107,7 +114,16 @@ import CryptoKit
         } catch {
             if success || !matched || error is Failure { throw error }
         }
-        java.waitUntilExit()
+        // Foundation 把进程退出的唤醒投递在启动线程的运行循环上，而异步任务恢复时可能已换到
+        // 另一条协作线程，waitUntilExit() 会一直等在错误的运行循环上。改为轮询它自己维护的运行标志。
+        let exitDeadline = ContinuousClock.now + .seconds(10)
+        while java.isRunning {
+            if ContinuousClock.now >= exitDeadline { throw Failure.mismatch }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        if mode.hasSuffix("-declines") {
+            guard let promptStart, promptStart.duration(to:.now) < .seconds(2) else { throw Failure.mismatch }
+        }
         let reopened = try TrustedPeerStore(storage:PrivateFileTrustedPeerStorage(directory:directory))
         guard matched, java.terminationStatus == 0, try reopened.count() == (success ? 1 : 0)
         else { throw Failure.mismatch }

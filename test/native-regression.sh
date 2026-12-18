@@ -16,7 +16,7 @@ for unit in AccessPolicy DeviceKey; do
 done
 for script in android/test-device-key android/test-qr test/key-interop test/trusted-peers \
               test/auto-admission test/screen-stream test/direct test/pairing-wire test/handshake \
-              test/pair-transport test/presence test/rendezvous-client test/ice-interop; do
+              test/pair-transport test/pair-controller test/presence test/rendezvous-client test/ice-interop; do
   echo "Running $script"
   bash "$script.sh"
 done

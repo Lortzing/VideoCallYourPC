@@ -10,7 +10,7 @@ import javax.imageio.ImageIO;
 public final class AppleQRCheck {
     public static void main(String[] args) throws Exception {
         DataInputStream in = new DataInputStream(System.in);
-        String expected = in.readUTF(); // VC1 text is ASCII.
+        String expected = in.readUTF(); // VC1 and VCP2 text is ASCII.
         byte[] png = new byte[in.readInt()];
         in.readFully(png);
         InvitationQR.checkPayload(png);

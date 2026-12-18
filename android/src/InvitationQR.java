@@ -22,7 +22,16 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
-/** Offline single-invitation QR check. Nothing here opens a socket or writes a log. */
+/**
+ * Offline single-invitation QR check. Nothing here opens a socket or writes a log.
+ *
+ * 两种邀请严格分开，只在这里共用"恰好一个二维码"的识别：
+ *   VC1   临时通话邀请，canonical 只接受 VC1，地址规则沿用原有通话通道。
+ *   VCP2  首次配对邀请，canonicalPairing 只接受 VCP2，地址必须是私网或全局单播
+ *         （与 PairingTransport 的正式规则一致：回环、链路本地、组播一律拒绝）。
+ * extract 返回二维码里的那一种规范文本，前缀决定它能去哪里：VC1 只能进通话通道，
+ * VCP2 只能进配对通道，两边各自拒绝对方的文本。图片里同时出现两个不同的二维码一律拒绝。
+ */
 final class InvitationQR {
     static final int MAX_BYTES = 12 * 1024 * 1024;
     static final int MAX_EDGE = 10000;
@@ -76,10 +85,7 @@ final class InvitationQR {
     }
 
     static String canonical(String raw) throws IOException {
-        if (raw == null || raw.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT_BYTES) throw new IOException();
-        String text = raw.trim();
-        if (text.indexOf('\0') >= 0) throw new IOException();
-        String[] parts = text.split("\\|", -1);
+        String[] parts = split(raw);
         if (parts.length != 3 || !"VC1".equals(parts[0])) throw new IOException();
         if (parseAddress(parts[1]) == null) throw new IOException();
         byte[] key;
@@ -94,7 +100,24 @@ final class InvitationQR {
         return out;
     }
 
-    /** Exactly one QR, then the same VC1 text a manual call would accept. */
+    /** 一次性配对邀请的规范文本：VCP2|数字地址|Base64(32 字节一次性传输密钥)。 */
+    static String canonicalPairing(String raw) throws IOException {
+        String[] parts = split(raw);
+        if (parts.length != 3 || !"VCP2".equals(parts[0])) throw new IOException();
+        if (parsePairingAddress(parts[1]) == null) throw new IOException();
+        byte[] key;
+        try {
+            key = Base64.getDecoder().decode(parts[2]);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException();
+        }
+        if (key.length != 32) throw new IOException();
+        String out = "VCP2|" + parts[1] + "|" + Base64.getEncoder().encodeToString(key);
+        if (out.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT_BYTES) throw new IOException();
+        return out;
+    }
+
+    /** 恰好一个二维码，然后是它那一种邀请的规范文本；其他内容一律拒绝。 */
     static String extract(int[] pixels, int width, int height) throws IOException {
         if (pixels == null || width < 1 || height < 1 || Math.max(width, height) > DECODE_EDGE) throw new IOException();
         if ((long) width * (long) height != pixels.length) throw new IOException();
@@ -103,7 +126,8 @@ final class InvitationQR {
         collect(found, new GlobalHistogramBinarizer(new RGBLuminanceSource(width, height, pixels)));
         List<Result> codes = distinct(found);
         if (codes.size() != 1 || codes.get(0).getText() == null) throw new IOException();
-        return canonical(codes.get(0).getText());
+        String text = codes.get(0).getText();
+        return text.trim().startsWith("VCP2|") ? canonicalPairing(text) : canonical(text);
     }
 
     private static void collect(List<Result> into, com.google.zxing.Binarizer binarizer) {
@@ -153,6 +177,39 @@ final class InvitationQR {
         int w = (width + sample - 1) / sample;
         int h = (height + sample - 1) / sample;
         return Math.max(w, h);
+    }
+
+    /** 去空白并按管道分成三段；过长或含 NUL 的文本直接拒绝。 */
+    private static String[] split(String raw) throws IOException {
+        if (raw == null || raw.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT_BYTES) throw new IOException();
+        String text = raw.trim();
+        if (text.indexOf('\0') >= 0) throw new IOException();
+        return text.split("\\|", -1);
+    }
+
+    /**
+     * 配对地址：字面量数字地址，且必须是私网或全局单播。
+     * IPv4 拒绝 0/8、回环、链路本地、组播与保留段，并拒绝带前导零的写法；
+     * IPv6 只接受 2000::/3 与 fc00::/7，因此回环、链路本地、组播、映射地址都落在范围外。
+     */
+    private static byte[] parsePairingAddress(String address) {
+        if (address == null || address.isEmpty() || address.length() > 39) return null;
+        if (address.indexOf('%') >= 0 || address.indexOf('\0') >= 0) return null;
+        if (address.indexOf(':') >= 0) {
+            if (address.indexOf('.') >= 0) return null;
+            byte[] v6 = parseV6(address);
+            if (v6 == null) return null;
+            int first = v6[0] & 0xff;
+            return (first & 0xe0) == 0x20 || (first & 0xfe) == 0xfc ? v6 : null;
+        }
+        byte[] v4 = parseV4(address);
+        if (v4 == null) return null;
+        int first = v4[0] & 0xff;
+        if (first == 0 || first == 127 || first >= 224 || (first == 169 && (v4[1] & 0xff) == 254)) return null;
+        for (String part : address.split("\\.", -1)) {
+            if (part.length() > 1 && part.charAt(0) == '0') return null;
+        }
+        return v4;
     }
 
     private static byte[] parseAddress(String address) {

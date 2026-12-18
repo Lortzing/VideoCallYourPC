@@ -1,0 +1,41 @@
+# 三端原生实施与验收
+
+Codex 维护接口和验收用例，独立构建、复现、审查和发布。Claude 实现业务、传输和测试，先由原作者修复失败项。Gemini 在 Grok Build 实现原生前端和交互，沿用 V2 与 V2.1。所有人遵守 AGENTS.md。全程不用真机、真实凭据或真实采集。
+
+| 顺序 | 可交付流程 | 通过条件 |
+| --- | --- | --- |
+| 1 | Mac 添加可信手机 → 两种手机导入 → 双向确认 → 重启列出 → 撤销或忘记 | 两端明确确认才入库，临时邀请仍可手动通话，取消和超时不登记，旧回调不能复活，默认手动接听 |
+| 2 | 选择已配对电脑 → 待机与拨号 → 手动接听 → 首帧 | 完成配对路由绑定和配置，签名协商，统计核验，拒绝中继，首帧确认后断开信令仍可传屏 |
+| 3 | 自动接听与恢复 | 单次、限时、长期分别验证，撤销失败全局阻断自动接听，锁屏停止，断网八秒不延长，恢复重新核验 |
+| 4 | 悬浮助手与双向消息 | 固定通话设备，响铃、手机朗读、画板、按住说话分别验证，退出清理 |
+| 5 | 任务与收件箱 | 单次、周期、Cron、变化回填、目标隔离，区分执行和投递，挂断仍保留任务 |
+
+每批先检查接口和负例，再运行隔离回环与默认、RTC 构建。应用入口须真实调用业务层，演示数据不能进入正式构建。最后按 PROJECT_PLAN.md 统一交用户验收。
+
+## 第一批并行开发接口
+
+Apple 业务只写 native/PairingController.swift 和 test/PairingControllerCheck.swift。实现 @MainActor final class PairingController: ObservableObject，无参数初始化不触发密钥创建。嵌套 Peer: Identifiable 含 id、name 两个 String。@Published private(set) 的 peers: [Peer]、busy: Bool、invitation: String、code: String、status: String，字符串空表示无。方法均同步返回 Void，由内部持有异步任务。
+
+    refresh()
+    listen(address: String, name: String)
+    join(invitation: String, name: String)
+    confirm()
+    cancel()
+    remove(id: String)
+
+Android 业务只写 android/src/PairingController.java、android/test/PairingControllerCheck.java 及必要的 android/src/InvitationQR.java 与 android/test/InvitationQRTest.java。包名沿用现有。构造 PairingController(java.io.File directory, Listener listener)，传 getNoBackupFilesDir()，Listener 单方法 void changed(State state)，回调在后台，UI 负责 runOnUiThread。State 不可变字段 List<Peer> peers、boolean busy、String code、String status。Peer 字段 String id、name。方法 void refresh()、join(String invitation,String name)、confirm()、cancel()、remove(String id)、close()，禁止阻塞 UI。close 后禁止新任务，UI 丢弃旧实例回调。
+
+两端 id 为配对设备稳定指纹小写十六进制。name 表示本地给对方的备注。remove 在 Mac 撤销，在手机忘记或本地撤销，随后列表隐藏。显式重配另行提供，普通配对绝不能复活撤销记录。状态只给安全中文提示。复用 PairingSession、系统 DeviceKey、TrustedPeers，已有身份缺失或不可读不得静默换钥。两分钟总期限包含人工核对。服务只在显式操作后启动。界面显示 code，只有用户点击号码一致才调用 confirm，取消、离开页面或后台调用 cancel。临时 VC1 与 VCP2 严格区分。
+
+Gemini 只写 native/App.swift、native/InvitationUI.swift、android/src/MainActivity.java 和新增的 native/PairingViews.swift、android/src/PairingViews.java。沿用现有 Call 和 ScreenSession，禁止修改业务层。实现 Mac 控制中心与手机首页、配对和临时连接、确认、设备列表与移除。Mac 仅在监听就绪时显示可复制的二维码，复制后只清除仍由本次操作写入的剪贴板内容。手机支持粘贴与现有相册识别，导入后必须显式操作。未接通的在线呼叫不得伪造状态。保留后台清理和转屏行为。无 WebView、无新依赖。
+## 首次创建设备身份的验收
+
+初始化和刷新不建钥。仅用户显式发起有效的 listen 或 join 时加载身份。仅当明确缺钥、可信记录可读且含撤销记录在内为空、没有本机身份标记时允许创建。已有合法密钥且首次登记时，在私有目录原子保存公钥指纹。取消配对、移除全部设备均保留标记。标记损坏、读写失败、已登记后缺钥或指纹变化均阻断配对，不自动覆盖。若密钥、标记和全部记录同时被清除，本地无法区分首次安装。
+
+合成测试需覆盖首次取消后重启、密钥丢失或变化、空设备列表仍保留标记、仅剩撤销记录、存储不可读和并发创建。验证拒绝时不调用创建且原标记不变。
+
+## 第二批接入顺序
+
+1. Apple 将签名描述交换与 SDK 数据通道接到 ScreenChannel。Android 从选中电脑和已存身份进入 RendezvousDial。两端先用注入的测试路由验证，默认包不加载 WebRTC。
+2. 替换测试路由分配。双方证明持有已配对密钥后才能登记，按配对代次撤销，服务只交换信令。真实服务使用 HTTPS，禁止把测试公钥管道、手填路由或回环 HTTP 作为产品入口。
+3. Mac 只在身份和通道通过检查后响铃，手动接听前零采集。拒绝、超时、后台、挂断均释放本轮。手机收到首帧、解码、展示后依次确认，再断开信令复核通道独立性。

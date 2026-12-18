@@ -8,26 +8,29 @@ import CoreImage
         }
         for address in ["192.168.0.1","fd00::2","2001:db8::1"] {
             precondition(LocalAddress.eligible(address))
-            let text = try Invite(address,create:true).text
-            let image = NSBitmapImageRep(cgImage:InvitationQR.generate(text)!)
-            let png = image.representation(using:.png,properties:[:])!
-            let result = try InvitationQR.extract(png)
-            precondition(result == text)
-            let child = Process(), pipe = Pipe()
-            child.executableURL = URL(fileURLWithPath:"/usr/bin/java")
-            child.arguments = ["-Djava.awt.headless=true","-cp",
-                ".local/direct-test:android/third_party/zxing/core-3.5.4.jar",
-                "com.lortzing.videocall.AppleQRCheck"]
-            child.standardInput = pipe
-            try child.run()
-            let stream = pipe.fileHandleForWriting
-            stream.write(withUnsafeBytes(of:UInt16(text.utf8.count).bigEndian) { Data($0) })
-            stream.write(Data(text.utf8))
-            stream.write(withUnsafeBytes(of:UInt32(png.count).bigEndian) { Data($0) })
-            stream.write(png)
-            stream.closeFile()
-            child.waitUntilExit()
-            precondition(child.terminationStatus == 0)
+            let temporary = try Invite(address,create:true).text
+            let pairing = try PairingInvite(address:address).text
+            for (text, kind) in [(temporary, InvitationKind.temporary(temporary)), (pairing, .pairing(pairing))] {
+                let image = NSBitmapImageRep(cgImage:InvitationQR.generate(text)!)
+                let png = image.representation(using:.png,properties:[:])!
+                let result = try InvitationQR.extractKind(png)
+                precondition(result == kind && InvitationQR.classify(text) == kind)
+                let child = Process(), pipe = Pipe()
+                child.executableURL = URL(fileURLWithPath:"/usr/bin/java")
+                child.arguments = ["-Djava.awt.headless=true","-cp",
+                    ".local/direct-test:android/third_party/zxing/core-3.5.4.jar",
+                    "com.lortzing.videocall.AppleQRCheck"]
+                child.standardInput = pipe
+                try child.run()
+                let stream = pipe.fileHandleForWriting
+                stream.write(withUnsafeBytes(of:UInt16(text.utf8.count).bigEndian) { Data($0) })
+                stream.write(Data(text.utf8))
+                stream.write(withUnsafeBytes(of:UInt32(png.count).bigEndian) { Data($0) })
+                stream.write(png)
+                stream.closeFile()
+                child.waitUntilExit()
+                precondition(child.terminationStatus == 0)
+            }
         }
         let invalidQR = NSBitmapImageRep(cgImage:InvitationQR.generate("not an invitation")!)
         precondition((try? InvitationQR.extract(invalidQR.representation(using:.png,properties:[:])!)) == nil)
