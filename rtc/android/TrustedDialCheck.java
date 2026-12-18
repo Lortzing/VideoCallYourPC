@@ -8,6 +8,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -16,19 +18,26 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -40,12 +49,18 @@ import java.util.function.Consumer;
 // 不创建真实 PeerConnection，不加载原生代码，不访问真实 Keystore、设备、外网或 UI。
 // 输出只有固定的场景名和通过情况，不打印路由标识、设备指纹、会话、签名、密钥、SDP、候选或响应内容。
 //
+// 已存路由（产品入口）另用真实的 PairedRouteStore：路由写进临时目录，拨号时由业务层自己读取，
+// 端点只用合成 HTTPS /v1 文本，不建立任何网络连接，也不经过真实 TLS。
+//
 // 编译与运行（SDK 取自已校验的 .local/rtc/150.7871.10/maven.aar）：
-//   bash .local/phase2-android/run.sh
+//   bash .local/phase4/android/run.sh
 public final class TrustedDialCheck {
     private static final long WAIT_MS = 15000L;
     private static final long PAIRED_AT = 1_700_000_000_000L;
     private static final String ROUTE = repeat("a", 64);
+    private static final String OTHER_ROUTE = repeat("b", 64);
+    /** 产品入口的已配置端点：合成 HTTPS /v1 文本，只用于路由记录核对，不连接。 */
+    private static final String ENDPOINT = "https://signal.example.test/v1";
     private static final String LOCAL_HOST = "candidate:1 1 udp 2130706431 192.0.2.1 51000 typ host";
     private static final String REMOTE_HOST = "candidate:1 1 udp 2130706431 192.0.2.2 52000 typ host";
     private static final String OFFER_SDP = sdp("actpass", REMOTE_HOST);
@@ -68,6 +83,13 @@ public final class TrustedDialCheck {
             "commit-boundary",
             "real-dial",
             "constants",
+            "stored-configuration",
+            "stored-success",
+            "stored-refusals",
+            "stored-races",
+            "stored-reload",
+            "stored-isolation",
+            "public-surface",
         };
         Scenario[] scenarios = {
             TrustedDialCheck::configuration,
@@ -80,6 +102,13 @@ public final class TrustedDialCheck {
             TrustedDialCheck::commitBoundary,
             TrustedDialCheck::realDial,
             TrustedDialCheck::constants,
+            TrustedDialCheck::storedConfiguration,
+            TrustedDialCheck::storedSuccess,
+            TrustedDialCheck::storedRefusals,
+            TrustedDialCheck::storedRaces,
+            TrustedDialCheck::storedReload,
+            TrustedDialCheck::storedIsolation,
+            TrustedDialCheck::publicSurface,
         };
         int failed = 0;
         for (int index = 0; index < scenarios.length; index++) {
@@ -112,16 +141,16 @@ public final class TrustedDialCheck {
             Recorder recorder = new Recorder();
             FakeCall call = new FakeCall();
             call.kind = RendezvousClient.Kind.OFFLINE;
-            // 正式入口：缺少显式注入的参数直接拒绝，不接触 Keystore。
-            rejects(() -> new TrustedDial(f.dir, null, ROUTE, null, null, 0), "public endpoint");
-            rejects(() -> new TrustedDial(f.dir, f.endpoint, "short", null, null, 0), "public route");
-            rejects(() -> new TrustedDial(null, f.endpoint, ROUTE, null, null, 0), "public directory");
-            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, "stun.example.com", 3478), "public factory");
-            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, "not a host", 3478), "public stun host");
-            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, "stun.example.com", 0), "public stun port");
-            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, "stun.example.com", 70000), "public stun range");
-            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, null, 3478), "public stun host missing");
-            // 包内入口同样校验 STUN 和其余注入项。
+            // 兼容入口：缺少显式注入的参数直接拒绝，不接触 Keystore。
+            rejects(() -> new TrustedDial(f.dir, null, ROUTE, null, null, 0), "compat endpoint");
+            rejects(() -> new TrustedDial(f.dir, f.endpoint, "short", null, null, 0), "compat route");
+            rejects(() -> new TrustedDial(null, f.endpoint, ROUTE, null, null, 0), "compat directory");
+            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, "stun.example.com", 3478), "compat factory");
+            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, "not a host", 3478), "compat stun host");
+            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, "stun.example.com", 0), "compat stun port");
+            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, "stun.example.com", 70000), "compat stun range");
+            rejects(() -> new TrustedDial(f.dir, f.endpoint, ROUTE, null, null, 3478), "compat stun host missing");
+            // 包内注入入口同样校验 STUN 和其余注入项。
             rejects(() -> new TrustedDial(f.dir, () -> f.key, f.endpoint, ROUTE, null, "stun.example.com", 0,
                 f.clock, factory(call)), "stun port");
             rejects(() -> new TrustedDial(f.dir, () -> f.key, f.endpoint, ROUTE, null, "localhost", 3478,
@@ -738,6 +767,545 @@ public final class TrustedDialCheck {
         equal(field(controller, "IDENTITY_BYTES"), field(TrustedDial.class, "IDENTITY_BYTES"), "identity marker length");
     }
 
+    // MARK: - 已存路由（产品入口）
+
+    /** 产品入口只接受非秘密参数：私有目录、已配置的 HTTPS /v1 端点、工厂和 STUN；路由无从传入。 */
+    private static void storedConfiguration() throws Exception {
+        Fixture f = Fixture.create();
+        try {
+            FakeCall call = new FakeCall();
+            // 正式入口：端点必须是 HTTPS /v1，工厂和 STUN 必须显式给出；构造不读文件、不接触 Keystore。
+            rejects(() -> new TrustedDial(f.dir, (String) null, null, null, 0), "stored endpoint");
+            rejects(() -> new TrustedDial(f.dir, ENDPOINT, null, null, 0), "stored factory");
+            rejects(() -> new TrustedDial(f.dir, ENDPOINT, null, "stun.example.com", 0), "stored stun port");
+            rejects(() -> new TrustedDial(f.dir, ENDPOINT, null, "not a host", 3478), "stored stun host");
+            rejects(() -> new TrustedDial(f.dir, ENDPOINT, null, null, 3478), "stored stun host missing");
+            rejects(() -> new TrustedDial(f.dir, "http://127.0.0.1:9/v1", null, null, 0), "stored plaintext loopback");
+            rejects(() -> new TrustedDial(f.dir, "https://signal.example.test/v2", null, null, 0), "stored path");
+            rejects(() -> new TrustedDial(f.dir, "https://user:secret@signal.example.test/v1", null, null, 0), "stored credentials");
+            rejects(() -> new TrustedDial(f.dir, "https://signal.example.test/v1?x=1", null, null, 0), "stored query");
+            rejects(() -> new TrustedDial(f.dir, "https://signal.example.test/v1#part", null, null, 0), "stored fragment");
+            rejects(() -> new TrustedDial(f.dir, "https://signal.example.test:0/v1", null, null, 0), "stored port");
+            // 包内注入入口同样校验。
+            rejects(() -> new TrustedDial(f.dir, () -> f.key, (String) null, null, null, 0, f.clock, factory(call)), "stored injected endpoint");
+            rejects(() -> new TrustedDial(null, () -> f.key, ENDPOINT, null, null, 0, f.clock, factory(call)), "stored directory");
+            rejects(() -> new TrustedDial(f.dir, null, ENDPOINT, null, null, 0, f.clock, factory(call)), "stored identity source");
+            rejects(() -> new TrustedDial(f.dir, () -> f.key, ENDPOINT, null, null, 0, null, factory(call)), "stored clock");
+            rejects(() -> new TrustedDial(f.dir, () -> f.key, ENDPOINT, null, null, 0, f.clock, null), "stored call factory");
+
+            // 没有路由记录时构造成功，拨号才拒绝；拒绝的拨号不创建任何文件。
+            TrustedDial dial = f.stored(factory(call));
+            check(!new File(f.dir, PairedRouteStore.FILE_NAME).exists(), "construction reads no route file");
+            Recorder recorder = new Recorder();
+            rejects(() -> dial.start(null, recorder), "stored null id");
+            rejects(() -> dial.start(f.id, null), "stored null listener");
+            dial.start(f.id, recorder);
+            rejects(() -> dial.start(f.id, recorder), "stored second start");
+            equal(TrustedDial.Code.ROUTE_MISSING, code(recorder.await()), "no stored route refuses the dial");
+            dial.close();
+            equal(0, call.dialCalls, "no call for a refused dial");
+            check(f.files().equals(Arrays.asList(TrustedDial.IDENTITY_FILE, TrustedPeers.FILE_NAME)),
+                "refused dial writes nothing");
+            check(!carries(dial.toString(), f.secrets()), "toString carries no identifiers");
+        } finally {
+            f.close();
+        }
+    }
+
+    /** 合成成功：业务层自己从同目录读到已存路由并用它拨号；接通后取消和关闭都不影响会话。 */
+    private static void storedSuccess() throws Exception {
+        Fixture f = Fixture.create();
+        try {
+            f.saveRoute(ENDPOINT, ROUTE);
+            byte[] before = f.routeBytes();
+            FakeCall call = new FakeCall();
+            Spy spy = new Spy(call);
+            Recorder recorder = new Recorder();
+            TrustedDial dial = f.stored(spy.factory());
+            dial.start(f.id, recorder);
+            Object result = recorder.await();
+            check(result == call.session, "stored route delivers the session");
+            equal(1, spy.created.get(), "one call created");
+            equal(1, spy.routes.size(), "one route handed to the call");
+            equal(ROUTE, spy.routes.get(0), "the call received the stored route");
+            equal(ENDPOINT, endpointUrl(spy.endpoint), "the call received the canonical configured endpoint");
+            equal("trusted-dial", recorder.readyThread, "callback runs on the dial worker");
+            equal(0, call.closeCalls, "handed call is not closed");
+            equal(0, call.cancelCalls, "handed call is not cancelled");
+            equal(0, recorder.failedCount.get(), "no failure after ready");
+            dial.cancel();
+            dial.close();
+            equal(0, call.session.closes, "cancel and close after hand-off leave the session alone");
+            equal(0, call.closeCalls, "close after hand-off does not touch the call");
+            check(Arrays.equals(before, f.routeBytes()), "dialing never rewrites the route file");
+            check(f.files().equals(Arrays.asList(TrustedDial.IDENTITY_FILE, PairedRouteStore.FILE_NAME,
+                TrustedPeers.FILE_NAME)), "dialing leaves no extra files");
+        } finally {
+            f.close();
+        }
+
+        // 端点按规范化形式比较：大小写、默认端口 443 的写法不同仍是同一个端点；其他端口保留。
+        Fixture g = Fixture.create();
+        try {
+            g.saveRoute("HTTPS://Signal.Example.TEST:443/v1", ROUTE);
+            Spy upper = new Spy(new FakeCall());
+            StoredOutcome first = stored(g, g.id, "https://SIGNAL.example.test/v1", upper);
+            check(first.result instanceof FakeSession, "equivalent endpoint spelling connects");
+            equal(ROUTE, upper.routes.get(0), "equivalent endpoint spelling finds the route");
+            equal(ENDPOINT, endpointUrl(upper.endpoint), "the call receives the canonical endpoint");
+
+            g.saveRoute("https://signal.example.test:8443/v1", OTHER_ROUTE);
+            Spy missing = new Spy(new FakeCall());
+            equal(TrustedDial.Code.ROUTE_MISSING, stored(g, g.id, ENDPOINT, missing).code(), "other port is another endpoint");
+            equal(0, missing.created.get(), "no call for another endpoint");
+            Spy other = new Spy(new FakeCall());
+            StoredOutcome second = stored(g, g.id, "https://signal.example.test:8443/v1", other);
+            check(second.result instanceof FakeSession, "saved port connects");
+            equal(OTHER_ROUTE, other.routes.get(0), "saved port finds its own route");
+            equal("https://signal.example.test:8443/v1", endpointUrl(other.endpoint), "non-default port is kept");
+        } finally {
+            g.close();
+        }
+    }
+
+    /** 拨号之前的各失败：缺失、端点不符、撤销、换钥、重配、标记缺失、文件损坏，都不创建拨号。 */
+    private static void storedRefusals() throws Exception {
+        // 没有路由记录；只有另一台电脑的路由。
+        Fixture missing = Fixture.create();
+        try {
+            expectStored(missing, null, TrustedDial.Code.ROUTE_MISSING, "no route file");
+            check(!new File(missing.dir, PairedRouteStore.FILE_NAME).exists(), "missing route file is never created");
+            String otherId = missing.saveOtherRoute(OTHER_ROUTE);
+            expectStored(missing, null, TrustedDial.Code.ROUTE_MISSING, "route of another device");
+            Spy other = new Spy(new FakeCall());
+            StoredOutcome outcome = stored(missing, otherId, ENDPOINT, other);
+            check(outcome.result instanceof FakeSession, "the device that owns the route connects");
+            equal(OTHER_ROUTE, other.routes.get(0), "the device that owns the route gets it");
+        } finally {
+            missing.close();
+        }
+
+        // 端点不符。
+        Fixture port = Fixture.create();
+        try {
+            port.saveRoute("https://signal.example.test:8443/v1", ROUTE);
+            expectStored(port, null, TrustedDial.Code.ROUTE_MISSING, "endpoint mismatch");
+        } finally {
+            port.close();
+        }
+
+        // 撤销；撤销后重配；撤销并清掉路由。
+        Fixture revoked = Fixture.create();
+        try {
+            revoked.saveRoute(ENDPOINT, ROUTE);
+            byte[] before = revoked.routeBytes();
+            expectStored(revoked, () -> revoke(revoked), TrustedDial.Code.REVOKED, "revoked");
+            check(Arrays.equals(before, revoked.routeBytes()), "revoked dial does not clear the route file");
+        } finally {
+            revoked.close();
+        }
+        Fixture repaired = Fixture.create();
+        try {
+            repaired.saveRoute(ENDPOINT, ROUTE);
+            // 重配后当前配对时间已变：旧配对登记的路由不再可用，按没有可用路由拒绝。
+            expectStored(repaired, () -> repair(repaired), TrustedDial.Code.ROUTE_MISSING, "repaired");
+        } finally {
+            repaired.close();
+        }
+        Fixture dropped = Fixture.create();
+        try {
+            dropped.saveRoute(ENDPOINT, ROUTE);
+            expectStored(dropped, () -> { revoke(dropped); dropped.forgetRoute(); }, TrustedDial.Code.REVOKED, "revoked and cleared");
+            check(!new String(dropped.routeBytes(), StandardCharsets.US_ASCII).contains(ROUTE),
+                "cleared route is gone from the file");
+        } finally {
+            dropped.close();
+        }
+
+        // 换钥、丢钥、标记不符、标记缺失。
+        Fixture changed = Fixture.create();
+        try {
+            changed.saveRoute(ENDPOINT, ROUTE);
+            expectStored(changed, () -> changed.keys.replace(), TrustedDial.Code.IDENTITY_CHANGED, "key replaced");
+        } finally {
+            changed.close();
+        }
+        Fixture lost = Fixture.create();
+        try {
+            lost.saveRoute(ENDPOINT, ROUTE);
+            int generates = lost.keys.generates;
+            expectStored(lost, () -> lost.keys.clear(), TrustedDial.Code.IDENTITY_MISSING, "key missing");
+            equal(generates, lost.keys.generates, "missing key is never created");
+        } finally {
+            lost.close();
+        }
+        Fixture unmarked = Fixture.create();
+        try {
+            unmarked.saveRoute(ENDPOINT, ROUTE);
+            expectStored(unmarked, () -> deleteMarker(unmarked), TrustedDial.Code.IDENTITY_MARKER_MISSING, "marker missing");
+            expectStored(unmarked, () -> replaceMarker(unmarked), TrustedDial.Code.IDENTITY_CHANGED, "marker mismatch");
+        } finally {
+            unmarked.close();
+        }
+
+        // 记录不可读、路由文件损坏、版本不受支持、路径被占用、目录对其他用户可写。
+        Fixture broken = Fixture.create();
+        try {
+            broken.saveRoute(ENDPOINT, ROUTE);
+            expectStored(broken, () -> corrupt(broken), TrustedDial.Code.STORE_UNAVAILABLE, "unreadable trust store");
+        } finally {
+            broken.close();
+        }
+        Fixture corrupt = Fixture.create();
+        try {
+            corrupt.saveRoute(ENDPOINT, ROUTE);
+            corruptRoute(corrupt);
+            byte[] before = corrupt.routeBytes();
+            expectStored(corrupt, null, TrustedDial.Code.ROUTE_STORE_CORRUPT, "corrupt route file");
+            check(Arrays.equals(before, corrupt.routeBytes()), "corrupt route file is not rewritten");
+        } finally {
+            corrupt.close();
+        }
+        Fixture unsupported = Fixture.create();
+        try {
+            unsupported.saveRoute(ENDPOINT, ROUTE);
+            expectStored(unsupported, () -> writeUnsupportedRoute(unsupported), TrustedDial.Code.ROUTE_STORE_UNAVAILABLE, "unsupported route version");
+        } finally {
+            unsupported.close();
+        }
+        Fixture occupied = Fixture.create();
+        try {
+            occupied.saveRoute(ENDPOINT, ROUTE);
+            expectStored(occupied, () -> occupyRoute(occupied), TrustedDial.Code.ROUTE_STORE_UNAVAILABLE, "unreadable route file");
+        } finally {
+            occupied.close();
+        }
+        Fixture shared = Fixture.create();
+        try {
+            shared.saveRoute(ENDPOINT, ROUTE);
+            check(shared.dir.setWritable(true, false), "directory becomes writable for others");
+            try {
+                expectStored(shared, null, TrustedDial.Code.ROUTE_STORE_UNAVAILABLE, "shared directory");
+            } finally {
+                shared.dir.setWritable(false, false);
+            }
+        } finally {
+            shared.close();
+        }
+
+        // 请求本身不合法、未知设备。
+        Fixture unknown = Fixture.create();
+        try {
+            unknown.saveRoute(ENDPOINT, ROUTE);
+            expectStored(unknown, null, TrustedDial.Code.INVALID_REQUEST, "invalid id", "not-an-id");
+            expectStored(unknown, null, TrustedDial.Code.UNKNOWN_DEVICE, "unknown id", repeat("c", 64));
+            expectStored(unknown, null, TrustedDial.Code.INVALID_REQUEST, "uppercase id", unknown.id.toUpperCase(Locale.US));
+        } finally {
+            unknown.close();
+        }
+    }
+
+    /** 拨号期间的竞态：路由、信任、身份或标记变化时，交付之前一律拒绝并关闭本轮；取消边界不变。 */
+    private static void storedRaces() throws Exception {
+        // 拨号进行中（替身停在拨号里）发生的变化；每个场景用独立的夹具，互不影响。
+        expectRace(null, null, "unchanged");
+        expectRace(g -> g.replaceRoute(OTHER_ROUTE), TrustedDial.Code.ROUTE_CHANGED, "route replaced");
+        expectRace(Fixture::forgetRoute, TrustedDial.Code.ROUTE_MISSING, "route cleared");
+        expectRace(TrustedDialCheck::corruptRoute, TrustedDial.Code.ROUTE_STORE_CORRUPT, "route file corrupted");
+        expectRace(TrustedDialCheck::revoke, TrustedDial.Code.REVOKED, "revoked");
+        expectRace(TrustedDialCheck::forget, TrustedDial.Code.UNKNOWN_DEVICE, "forgotten");
+        expectRace(TrustedDialCheck::repair, TrustedDial.Code.PEER_CHANGED, "repaired");
+        expectRace(TrustedDialCheck::rename, TrustedDial.Code.PAIRING_CHANGED, "renamed");
+        expectRace(g -> g.keys.replace(), TrustedDial.Code.IDENTITY_CHANGED, "key replaced");
+        expectRace(TrustedDialCheck::deleteMarker, TrustedDial.Code.IDENTITY_MARKER_MISSING, "marker deleted");
+        // 路由被改写后又改回同一条：交付之前读到的仍是拨号时的那一条。
+        expectRace(g -> { g.replaceRoute(OTHER_ROUTE); g.replaceRoute(ROUTE); }, null, "route restored");
+
+        Fixture f = Fixture.create();
+        try {
+            f.saveRoute(ENDPOINT, ROUTE);
+            // 协商完成、交付提交之前取消：没有回调，会话和拨号各关闭一次。
+            FakeCall ready = new FakeCall();
+            Spy readySpy = new Spy(ready);
+            Recorder silent = new Recorder();
+            CountDownLatch aboutToHandOff = new CountDownLatch(1);
+            // 停在交付前的最后一步，等取消到达后再继续：取消先于提交。
+            ready.session.onOpen = () -> {
+                aboutToHandOff.countDown();
+                while (ready.cancelCalls == 0) Thread.yield();
+            };
+            TrustedDial beforeCommit = f.stored(readySpy.factory());
+            beforeCommit.start(f.id, silent);
+            check(aboutToHandOff.await(WAIT_MS, TimeUnit.MILLISECONDS), "about to hand off");
+            beforeCommit.cancel();
+            awaitClosed(ready);
+            equal(0, silent.callbacks(), "no callback when cancelled before the commit");
+            equal(1, ready.session.closes, "session closed on cancel");
+            equal(1, ready.closeCalls, "call closed on cancel");
+            beforeCommit.close();
+
+            // 拨号中取消：没有回调，本轮被取消并关闭，不再协商。
+            FakeCall dialing = new FakeCall();
+            dialing.blockDial = true;
+            Spy dialingSpy = new Spy(dialing);
+            Recorder none = new Recorder();
+            TrustedDial stopping = f.stored(dialingSpy.factory());
+            stopping.start(f.id, none);
+            check(dialing.dialEntered.await(WAIT_MS, TimeUnit.MILLISECONDS), "dial started");
+            stopping.cancel();
+            stopping.cancel();
+            settle();
+            equal(0, none.callbacks(), "no callback after cancel while dialing");
+            equal(1, dialing.cancelCalls, "call cancelled once");
+            equal(1, dialing.closeCalls, "call closed");
+            equal(0, dialing.answerCalls, "no negotiation after cancel");
+            dialing.release.countDown();
+            stopping.close();
+
+            // 刚启动就取消：无论后台线程走到哪一步都没有回调；已创建的拨号恰好关闭一次。
+            for (int attempt = 0; attempt < 8; attempt++) {
+                FakeCall quick = new FakeCall();
+                quick.blockDial = true;
+                Spy quickSpy = new Spy(quick);
+                Recorder quiet = new Recorder();
+                TrustedDial immediate = f.stored(quickSpy.factory());
+                immediate.start(f.id, quiet);
+                immediate.cancel();
+                settle();
+                equal(0, quiet.callbacks(), "no callback when cancelled right after start");
+                check(quickSpy.created.get() == 0 || quick.closeCalls == 1, "a created call is closed exactly once");
+                quick.release.countDown();
+                immediate.close();
+            }
+        } finally {
+            f.close();
+        }
+    }
+
+    /** 每次拨号都重新读取：上一轮的路由不会被复用；并发拨号各自读到同一条已存路由。 */
+    private static void storedReload() throws Exception {
+        Fixture f = Fixture.create();
+        try {
+            f.saveRoute(ENDPOINT, ROUTE);
+            Spy first = new Spy(new FakeCall());
+            check(stored(f, f.id, ENDPOINT, first).result instanceof FakeSession, "first dial connects");
+            equal(ROUTE, first.routes.get(0), "first dial uses the first route");
+            f.replaceRoute(OTHER_ROUTE);
+            Spy second = new Spy(new FakeCall());
+            check(stored(f, f.id, ENDPOINT, second).result instanceof FakeSession, "second dial connects");
+            equal(OTHER_ROUTE, second.routes.get(0), "second dial re-reads the route");
+
+            int count = 4;
+            ExecutorService pool = Executors.newFixedThreadPool(count);
+            try {
+                List<Future<StoredOutcome>> futures = new ArrayList<Future<StoredOutcome>>();
+                for (int index = 0; index < count; index++) {
+                    futures.add(pool.submit(() -> stored(f, f.id, ENDPOINT, new Spy(new FakeCall()))));
+                }
+                for (Future<StoredOutcome> future : futures) {
+                    StoredOutcome outcome = future.get(WAIT_MS, TimeUnit.MILLISECONDS);
+                    check(outcome.result instanceof FakeSession, "concurrent dial connects");
+                    equal(OTHER_ROUTE, outcome.spy.routes.get(0), "concurrent dial reads the stored route");
+                    equal(1, outcome.spy.created.get(), "concurrent dial creates one call");
+                }
+            } finally {
+                pool.shutdownNow();
+            }
+        } finally {
+            f.close();
+        }
+    }
+
+    /** 状态、错误和回调只含固定种类，不含路由、端点、指纹和目录。 */
+    private static void storedIsolation() throws Exception {
+        Fixture f = Fixture.create();
+        try {
+            f.saveRoute(ENDPOINT, ROUTE);
+            String[] secrets = f.secrets();
+            Spy offline = new Spy(new FakeCall());
+            offline.call.kind = RendezvousClient.Kind.OFFLINE;
+            StoredOutcome outcome = stored(f, f.id, ENDPOINT, offline);
+            equal(TrustedDial.Code.OFFLINE, outcome.code(), "offline through the stored route");
+            equal(1, offline.created.get(), "offline still created the call");
+            equal(ROUTE, offline.routes.get(0), "offline used the stored route");
+            check(outcome.result instanceof TrustedDial.Failure, "offline is a failure");
+            check(!carries(outcome.result.toString(), secrets), "callback failure carries no identifiers");
+            check(!carries(((TrustedDial.Failure) outcome.result).getMessage(), secrets), "callback message carries no identifiers");
+            check(((TrustedDial.Failure) outcome.result).getCause() == null, "callback failure has no cause");
+
+            TrustedDial.Code[] codes = {
+                TrustedDial.Code.ROUTE_MISSING,
+                TrustedDial.Code.ROUTE_CHANGED,
+                TrustedDial.Code.ROUTE_STORE_CORRUPT,
+                TrustedDial.Code.ROUTE_STORE_UNAVAILABLE,
+            };
+            for (TrustedDial.Code code : codes) {
+                TrustedDial.Failure failure = new TrustedDial.Failure(code);
+                equal("trusted-dial: " + code.name().toLowerCase(Locale.US), failure.getMessage(), "fixed message");
+                equal("TrustedDial.Failure[" + code + "]", failure.toString(), "fixed toString");
+                check(failure.getCause() == null, "failure has no cause");
+                check(!carries(failure.getMessage(), secrets) && !carries(failure.toString(), secrets),
+                    "failure carries no identifiers");
+            }
+            check(f.files().equals(Arrays.asList(TrustedDial.IDENTITY_FILE, PairedRouteStore.FILE_NAME,
+                TrustedPeers.FILE_NAME)), "failed dial leaves no extra files");
+        } finally {
+            f.close();
+        }
+    }
+
+    // MARK: - 对外可见的构造器
+
+    /** 只有产品构造器是 public：显式 route 的兼容入口和注入入口都只在包内可见，包外无法传入路由。 */
+    private static void publicSurface() throws Exception {
+        List<String> exposed = new ArrayList<String>();
+        for (Constructor<?> constructor : TrustedDial.class.getDeclaredConstructors()) {
+            if (Modifier.isPublic(constructor.getModifiers())) exposed.add(signature(constructor));
+        }
+        check(exposed.size() == 1, "exactly one public constructor");
+        equal("java.io.File,java.lang.String,org.webrtc.PeerConnectionFactory,java.lang.String,int",
+            exposed.get(0), "the only public constructor is the product entry");
+        // 兼容入口仍然存在，但既不是 public，也不是 protected 或 private。
+        check(packagePrivate(TrustedDial.class.getDeclaredConstructor(File.class, RendezvousClient.Endpoint.class,
+            String.class, org.webrtc.PeerConnectionFactory.class, String.class, int.class)),
+            "explicit route entry is package-private");
+    }
+
+    private static boolean packagePrivate(Constructor<?> constructor) {
+        int modifiers = constructor.getModifiers();
+        return !Modifier.isPublic(modifiers) && !Modifier.isProtected(modifiers) && !Modifier.isPrivate(modifiers);
+    }
+
+    /** 构造器的参数类型名，逗号分隔；不含任何值。 */
+    private static String signature(Constructor<?> constructor) {
+        StringBuilder text = new StringBuilder();
+        for (Class<?> type : constructor.getParameterTypes()) {
+            if (text.length() > 0) text.append(',');
+            text.append(type.getName());
+        }
+        return text.toString();
+    }
+
+    // MARK: - 已存路由的运行与断言
+
+    /** 一次已存路由拨号：id、端点、记录工厂；before 在 start 之前执行。 */
+    private static StoredOutcome stored(Fixture f, String id, String endpoint, Spy spy, Runnable before)
+            throws Exception {
+        Recorder recorder = new Recorder();
+        TrustedDial dial = f.stored(endpoint, spy.factory());
+        if (before != null) before.run();
+        dial.start(id, recorder);
+        Object result = recorder.await();
+        dial.close();
+        return new StoredOutcome(recorder, result, spy);
+    }
+
+    private static StoredOutcome stored(Fixture f, String id, String endpoint, Spy spy) throws Exception {
+        return stored(f, id, endpoint, spy, null);
+    }
+
+    /** 拨号之前的拒绝：固定种类，不创建拨号，不协商。 */
+    private static void expectStored(Fixture f, Runnable before, TrustedDial.Code expected, String label)
+            throws Exception {
+        expectStored(f, before, expected, label, f.id);
+    }
+
+    private static void expectStored(Fixture f, Runnable before, TrustedDial.Code expected, String label, String id)
+            throws Exception {
+        Spy spy = new Spy(new FakeCall());
+        StoredOutcome outcome = stored(f, id, ENDPOINT, spy, before);
+        equal(expected, outcome.code(), label);
+        equal(0, outcome.recorder.readyCount.get(), label + ": no session handed");
+        equal(0, spy.created.get(), label + ": no call created");
+        equal(0, spy.call.dialCalls, label + ": nothing dialed");
+    }
+
+    /**
+     * 拨号进行中发生变化：替身停在拨号里，变化发生后再放行。
+     * 期望为 null 时必须交付会话，否则必须以固定种类拒绝并关闭本轮。每个场景用独立的夹具。
+     */
+    private static void expectRace(Consumer<Fixture> during, TrustedDial.Code expected, String label)
+            throws Exception {
+        Fixture f = Fixture.create();
+        try {
+            f.saveRoute(ENDPOINT, ROUTE);
+            FakeCall call = new FakeCall();
+            call.blockDial = true;
+            Spy spy = new Spy(call);
+            Recorder recorder = new Recorder();
+            TrustedDial dial = f.stored(spy.factory());
+            dial.start(f.id, recorder);
+            check(call.dialEntered.await(WAIT_MS, TimeUnit.MILLISECONDS), label + ": dial started");
+            if (during != null) during.accept(f);
+            call.release.countDown();
+            Object result = recorder.await();
+            dial.close();
+            equal(1, spy.created.get(), label + ": one call created");
+            equal(ROUTE, spy.routes.get(0), label + ": the call used the stored route");
+            if (expected == null) {
+                check(result == call.session, label + ": session delivered");
+                equal(0, call.session.closes, label + ": handed session stays open");
+                equal(0, call.closeCalls, label + ": handed call is not closed");
+                return;
+            }
+            equal(expected, code(result), label);
+            equal(0, recorder.readyCount.get(), label + ": no session handed");
+            equal(1, recorder.failedCount.get(), label + ": one failure");
+            equal(1, call.closeCalls, label + ": call closed once");
+            equal(1, call.session.closes, label + ": session closed");
+        } finally {
+            f.close();
+        }
+    }
+
+    /** 文本里出现任何一个敏感值就返回 true。 */
+    private static boolean carries(String text, String[] secrets) {
+        if (text == null) return false;
+        for (String secret : secrets) {
+            if (secret != null && !secret.isEmpty() && text.contains(secret)) return true;
+        }
+        return false;
+    }
+
+    /** 拨号用的端点地址（测试专用反射，只读）。 */
+    private static String endpointUrl(RendezvousClient.Endpoint endpoint) throws Exception {
+        if (endpoint == null) throw new AssertionError("no endpoint was handed to the call");
+        java.lang.reflect.Field field = RendezvousClient.Endpoint.class.getDeclaredField("url");
+        field.setAccessible(true);
+        return ((java.net.URL) field.get(endpoint)).toString();
+    }
+
+    private static void corruptRoute(Fixture f) {
+        try {
+            byte[] content = f.routeBytes();
+            // 改动路由标识里的一个字符：字段仍然合法，但整体校验和不再相符。
+            content[content.length - 80] = (byte) (content[content.length - 80] == 'a' ? 'b' : 'a');
+            Files.write(new File(f.dir, PairedRouteStore.FILE_NAME).toPath(), content);
+        } catch (IOException error) {
+            throw new IllegalStateException("corrupt route");
+        }
+    }
+
+    /** 校验和正确、版本号为 2 的记录文件：版本不受支持。 */
+    private static void writeUnsupportedRoute(Fixture f) {
+        try {
+            byte[] body = "videocall-paired-routes\t2\ngeneration\t1\nroutes\t0\nend\n".getBytes(StandardCharsets.UTF_8);
+            String digest = hex(MessageDigest.getInstance("SHA-256").digest(body));
+            byte[] tail = ("sha256\t" + digest + "\n").getBytes(StandardCharsets.US_ASCII);
+            byte[] content = Arrays.copyOf(body, body.length + tail.length);
+            System.arraycopy(tail, 0, content, body.length, tail.length);
+            Files.write(new File(f.dir, PairedRouteStore.FILE_NAME).toPath(), content);
+        } catch (IOException | java.security.NoSuchAlgorithmException error) {
+            throw new IllegalStateException("unsupported route");
+        }
+    }
+
+    /** 把路由文件换成目录：路径存在但读不出。 */
+    private static void occupyRoute(Fixture f) {
+        File path = new File(f.dir, PairedRouteStore.FILE_NAME);
+        if (!path.delete() || !path.mkdir()) throw new IllegalStateException("occupy route");
+    }
+
     // MARK: - 运行与断言
 
     private static Outcome run(Fixture f, TrustedDial.CallFactory calls, String id) throws Exception {
@@ -960,6 +1528,44 @@ public final class TrustedDialCheck {
 
         TrustedDial.Code code() {
             return TrustedDialCheck.code(result);
+        }
+    }
+
+    /** 一次已存路由拨号的结果。 */
+    private static final class StoredOutcome {
+        final Recorder recorder;
+        final Object result;
+        final Spy spy;
+
+        StoredOutcome(Recorder recorder, Object result, Spy spy) {
+            this.recorder = recorder;
+            this.result = result;
+            this.spy = spy;
+        }
+
+        TrustedDial.Code code() {
+            return TrustedDialCheck.code(result);
+        }
+    }
+
+    /** 记录拨号工厂收到的路由和端点；始终给出同一条替身。 */
+    private static final class Spy {
+        final FakeCall call;
+        final AtomicInteger created = new AtomicInteger();
+        final List<String> routes = Collections.synchronizedList(new ArrayList<String>());
+        volatile RendezvousClient.Endpoint endpoint;
+
+        Spy(FakeCall call) {
+            this.call = call;
+        }
+
+        TrustedDial.CallFactory factory() {
+            return (e, r, key, peers, target, clock, peerFactory, stunHost, stunPort) -> {
+                created.incrementAndGet();
+                routes.add(r);
+                endpoint = e;
+                return call;
+            };
         }
     }
 
@@ -1249,6 +1855,72 @@ public final class TrustedDialCheck {
             } catch (IOException error) {
                 throw new IllegalStateException("marker");
             }
+        }
+
+        /** 产品入口的包内形式：端点是合成 HTTPS /v1 文本，路由只来自同目录的记录。 */
+        TrustedDial stored(String endpoint, TrustedDial.CallFactory calls) {
+            return new TrustedDial(dir, () -> key, endpoint, null, null, 0, clock, calls);
+        }
+
+        TrustedDial stored(TrustedDial.CallFactory calls) {
+            return stored(ENDPOINT, calls);
+        }
+
+        /** 像登记流程那样把路由写进同目录的记录：按当前可信记录固定目标后保存。 */
+        void saveRoute(String endpoint, String route) throws Exception {
+            TrustedPeers peers = new TrustedPeers(dir);
+            Presence.Target target = Presence.target(key, phone.x963(), peers, id, mac.x963(), PAIRED_AT);
+            new PairedRouteStore(dir, key, phone.x963(), peers).save(target, endpoint, route);
+        }
+
+        /** 重新登记：同一对端改存另一条路由。 */
+        void replaceRoute(String route) {
+            try {
+                saveRoute(ENDPOINT, route);
+            } catch (Exception error) {
+                throw new IllegalStateException("replace route");
+            }
+        }
+
+        /** 清除该对端的路由（忘记或撤销时的清理）。 */
+        void forgetRoute() {
+            try {
+                new PairedRouteStore(dir, key, phone.x963(), new TrustedPeers(dir)).forget(mac);
+            } catch (TrustedPeersException | PairedRouteStore.Failure error) {
+                throw new IllegalStateException("forget route");
+            }
+        }
+
+        /** 另一台电脑配对并登记路由；返回它的 id。 */
+        String saveOtherRoute(String route) throws Exception {
+            KeyPair pair = softwareKey();
+            DeviceKeyPublic other = DeviceKeyPublic.parse(x963((ECPublicKey) pair.getPublic()));
+            String otherId = hex(other.fingerprint());
+            TrustedPeers peers = new TrustedPeers(dir);
+            peers.pair(other, "Other", PAIRED_AT + 1);
+            Presence.Target target = Presence.target(key, phone.x963(), peers, otherId, other.x963(), PAIRED_AT + 1);
+            new PairedRouteStore(dir, key, phone.x963(), peers).save(target, ENDPOINT, route);
+            return otherId;
+        }
+
+        /** 路由记录文件的字节；文件不存在时返回 null。 */
+        byte[] routeBytes() throws IOException {
+            File path = new File(dir, PairedRouteStore.FILE_NAME);
+            return path.isFile() ? Files.readAllBytes(path.toPath()) : null;
+        }
+
+        /** 目录里的文件名，升序。 */
+        List<String> files() {
+            String[] names = dir.list();
+            List<String> sorted = new ArrayList<String>(names == null ? 0 : names.length);
+            if (names != null) Collections.addAll(sorted, names);
+            Collections.sort(sorted);
+            return sorted;
+        }
+
+        /** 不得出现在状态、错误或回调里的值。 */
+        String[] secrets() {
+            return new String[] {ROUTE, OTHER_ROUTE, ENDPOINT, "signal.example.test", id, dir.getPath()};
         }
 
         TrustedDial dial(TrustedDial.CallFactory calls) {

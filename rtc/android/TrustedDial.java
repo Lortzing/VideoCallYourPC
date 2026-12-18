@@ -22,7 +22,13 @@ import org.webrtc.PeerConnectionFactory;
 //   都阻断。标记缺失时不拨号，也绝不补建；交付界面之前再复核一次标记。
 // - 可信记录每次都重新打开、按用户所选 id 查找；固定目标后，交付界面之前再核对一次，
 //   失败后再核对一次，以便把笼统的传输失败细化为撤销、换钥、忘记或记录不可读。
-// - Endpoint、route、PeerConnectionFactory、STUN 主机和端口都由调用方显式注入，构造时校验。
+// - 产品入口只接收非秘密参数：私有目录、安装包内配置的 HTTPS /v1 端点、PeerConnectionFactory 和 STUN 参数。
+//   路由标识从不由调用方传入：每次拨号都新建 PairedRouteStore、从同一个私有目录重新读取，按已固定的
+//   目标（对端公钥与配对时间）和已配置端点取路由；没有可用路由就拒绝，不回退到任何旧路由。
+//   交付界面之前再从同目录读一次，路由必须仍是拨号时的那一条。
+// - 显式 route 的构造器是包内可见的兼容测试入口，包外无法调用；它不做路由记录核对。
+// - Endpoint、PeerConnectionFactory、STUN 主机和端口都由调用方显式给出，构造时校验；
+//   route 只出现在包内的兼容入口。
 // - 拨号复用 RendezvousDial，协商复用 ScreenChannel.answer；两者都不改动。
 // - 不记录任何内容：toString、错误和回调都不含路由标识、设备指纹、端点、会话、密钥、SDP 或候选。
 // - 回调与取消、关闭在同一个提交点串行：每个回调发出之前都在同一把锁里确认没有被取消或关闭，
@@ -76,7 +82,15 @@ public final class TrustedDial implements AutoCloseable {
         /** 拨号没有拿到可用结果。 */
         DIAL_FAILED,
         /** 协商失败：offer 校验、回答、路径或通道。 */
-        NEGOTIATION_FAILED
+        NEGOTIATION_FAILED,
+        /** 没有可用于所选电脑和已配置端点的已存路由：缺失、保存时的端点不同，或路由属于更早的配对。 */
+        ROUTE_MISSING,
+        /** 已存路由在本次拨号期间被替换或清除，交付之前复核时已不是拨号时的那一条。 */
+        ROUTE_CHANGED,
+        /** 路由记录文件损坏。 */
+        ROUTE_STORE_CORRUPT,
+        /** 路由记录无法读取、版本不受支持、目录不可用或读取期间被改写。 */
+        ROUTE_STORE_UNAVAILABLE
     }
 
     /** 拨号失败。只含固定种类，文本不含任何输入。 */
@@ -148,6 +162,9 @@ public final class TrustedDial implements AutoCloseable {
     private final File directory;
     private final IdentitySource identity;
     private final RendezvousClient.Endpoint endpoint;
+    /** 已配置端点的规范文本；只有从已存路由拨号时非空。 */
+    private final String endpointText;
+    /** 显式注入的路由；产品入口为 null，路由只在拨号线程上读取。 */
     private final String route;
     private final PeerConnectionFactory factory;
     private final String stunHost;
@@ -167,16 +184,28 @@ public final class TrustedDial implements AutoCloseable {
     // MARK: - 初始化
 
     /**
-     * 正式入口。directory 传 getNoBackupFilesDir()；endpoint、route、factory 和 STUN 参数必须显式给出。
+     * 产品入口：从已存路由拨号。directory 传 getNoBackupFilesDir()；endpoint 传安装包内配置的
+     * HTTPS /v1 地址（与 PairingController 用同一个规范化规则，只接受 HTTPS，不接受明文回环）；
+     * factory 和 STUN 参数必须显式给出。调用方不传路由：路由在拨号线程上从同目录的
+     * PairedRouteStore 读取。构造不读文件、不接触 Keystore、不起线程。
+     */
+    public TrustedDial(File directory, String endpoint, PeerConnectionFactory factory, String stunHost,
+                       int stunPort) {
+        this(directory, requireStoredFactory(endpoint, factory, stunHost, stunPort), endpoint, factory, stunHost,
+            stunPort, Presence.SYSTEM_CLOCK, TrustedDial::live);
+    }
+
+    /**
+     * 包内兼容测试入口：路由由调用方显式给出，不读路由记录；包外不可见，正式界面无法传入路由。
      * 构造不读文件、不接触 Keystore、不起线程。
      */
-    public TrustedDial(File directory, RendezvousClient.Endpoint endpoint, String route,
-                       PeerConnectionFactory factory, String stunHost, int stunPort) {
+    TrustedDial(File directory, RendezvousClient.Endpoint endpoint, String route,
+                PeerConnectionFactory factory, String stunHost, int stunPort) {
         this(directory, requireFactory(endpoint, route, factory, stunHost, stunPort),
             endpoint, route, factory, stunHost, stunPort, Presence.SYSTEM_CLOCK, TrustedDial::live);
     }
 
-    /** 包内入口：注入身份来源、时钟和拨号工厂。 */
+    /** 包内注入入口：显式路由，另注入身份来源、时钟和拨号工厂。 */
     TrustedDial(File directory, IdentitySource identity, RendezvousClient.Endpoint endpoint, String route,
                 PeerConnectionFactory factory, String stunHost, int stunPort, Presence.Clock clock,
                 CallFactory calls) {
@@ -190,12 +219,49 @@ public final class TrustedDial implements AutoCloseable {
         this.directory = directory;
         this.identity = identity;
         this.endpoint = endpoint;
+        this.endpointText = null;
         this.route = route;
         this.factory = factory;
         this.stunHost = stunHost;
         this.stunPort = stunPort;
         this.clock = clock;
         this.calls = calls;
+    }
+
+    /** 包内注入入口：已存路由，另注入身份来源、时钟和拨号工厂。端点先规范化；不是 HTTPS /v1 就拒绝。 */
+    TrustedDial(File directory, IdentitySource identity, String endpoint, PeerConnectionFactory factory,
+                String stunHost, int stunPort, Presence.Clock clock, CallFactory calls) {
+        // 注入的拨号工厂不使用 factory 时可以传 null；正式入口自己要求非空。
+        if (directory == null || identity == null || clock == null || calls == null) {
+            throw new IllegalArgumentException("trusted-dial: invalid configuration");
+        }
+        DirectRTC.configuration(stunHost, stunPort);
+        String canonical;
+        try {
+            // 只接受 HTTPS /v1：明文回环端点也不接受。异常文本不带出输入。
+            canonical = PairedRouteStore.canonicalEndpoint(endpoint);
+            this.endpoint = RendezvousClient.endpoint(canonical, false);
+        } catch (PairedRouteStore.Failure | RuntimeException error) {
+            throw new IllegalArgumentException("trusted-dial: invalid configuration");
+        }
+        this.directory = directory;
+        this.identity = identity;
+        this.endpointText = canonical;
+        this.route = null;
+        this.factory = factory;
+        this.stunHost = stunHost;
+        this.stunPort = stunPort;
+        this.clock = clock;
+        this.calls = calls;
+    }
+
+    private static IdentitySource requireStoredFactory(String endpoint, PeerConnectionFactory factory,
+                                                       String stunHost, int stunPort) {
+        if (endpoint == null || factory == null) {
+            throw new IllegalArgumentException("trusted-dial: invalid configuration");
+        }
+        DirectRTC.configuration(stunHost, stunPort);
+        return keystoreIdentity();
     }
 
     private static IdentitySource requireFactory(RendezvousClient.Endpoint endpoint, String route,
@@ -280,6 +346,8 @@ public final class TrustedDial implements AutoCloseable {
         DeviceKey key = null;
         DeviceKeyPublic own = null;
         Presence.Target target = null;
+        // 本轮实际使用的路由：显式注入的，或拨号时从路由记录读到的。
+        String route = this.route;
         try {
             if (!RendezvousWire.isId(id)) throw new Failure(Code.INVALID_REQUEST);
             checkStopped();
@@ -295,6 +363,11 @@ public final class TrustedDial implements AutoCloseable {
             TrustedPeers peers = openStore();
             target = pin(key, own, peers, id);
             checkStopped();
+            if (endpointText != null) {
+                // 产品入口：每次都从同目录重新取路由，缺失、端点不符或不再可信都到此为止。
+                route = loadRoute(key, own, peers, target);
+                checkStopped();
+            }
             synchronized (lock) {
                 checkStopped();
                 current = call = calls.create(endpoint, route, key, peers, target, clock, factory, stunHost, stunPort);
@@ -309,7 +382,7 @@ public final class TrustedDial implements AutoCloseable {
             ScreenSession session = current.answer();
             checkStopped();
             // 交付之前再核对一次：撤销、换钥、忘记、改名或记录不可读都不交给界面。
-            recheck(key, own, id, target);
+            recheck(key, own, id, target, route);
             if (!session.isOpen() || !current.isCurrent()) throw new Failure(Code.NEGOTIATION_FAILED);
             // 交付的提交点：取消或关闭先到就不交付，转入失败路径关闭会话。
             if (!commit()) throw new Failure(stoppedCode());
@@ -411,13 +484,55 @@ public final class TrustedDial implements AutoCloseable {
         return Presence.target(key, own.x963(), peers, id, record.publicKey().x963(), record.pairedAtMs());
     }
 
-    /** 交付界面之前的复核：标记再核对一次；重新打开记录，按固定的目标核对一遍，并要求写入代数没有变化。 */
-    private void recheck(DeviceKey key, DeviceKeyPublic own, String id, Presence.Target target)
+    /**
+     * 交付界面之前的复核：标记再核对一次；重新打开记录，按固定的目标核对一遍，并要求写入代数没有变化；
+     * 产品入口再从同目录读一次路由，必须仍是拨号时的那一条。
+     */
+    private void recheck(DeviceKey key, DeviceKeyPublic own, String id, Presence.Target target, String route)
             throws Failure, TrustedPeersException, PresenceException {
         verifyMarker(own);
-        Presence.Target live = Presence.target(key, own.x963(), openStore(), id,
+        TrustedPeers peers = openStore();
+        Presence.Target live = Presence.target(key, own.x963(), peers, id,
             target.publicKey(), target.pairedAtMs());
         if (live.generation() != target.generation()) throw new Failure(Code.PAIRING_CHANGED);
+        if (endpointText != null && !route.equals(loadRoute(key, own, peers, target))) {
+            throw new Failure(Code.ROUTE_CHANGED);
+        }
+    }
+
+    /**
+     * 产品入口取路由：新建 PairedRouteStore，从同一个私有目录重新读取，按已固定的目标和已配置端点取路由。
+     * 记录里没有这条路由、保存时的端点不同、本机身份已变，或对端已撤销、忘记、换钥、重配，都拒绝；
+     * 文件损坏或读不出单独报告。不创建、修改或清除任何路由条目（记录层打开时只会删除残留的临时文件）。
+     */
+    private String loadRoute(DeviceKey key, DeviceKeyPublic own, TrustedPeers peers, Presence.Target target)
+            throws Failure {
+        String stored;
+        try {
+            stored = new PairedRouteStore(directory, key, own.x963(), peers).load(target, endpointText);
+        } catch (PairedRouteStore.Failure error) {
+            throw new Failure(routeStore(error.kind()));
+        } catch (RuntimeException error) {
+            throw new Failure(Code.ROUTE_STORE_UNAVAILABLE);
+        }
+        if (stored == null) throw new Failure(Code.ROUTE_MISSING);
+        if (!RendezvousWire.isId(stored)) throw new Failure(Code.ROUTE_STORE_CORRUPT);
+        return stored;
+    }
+
+    /** 路由记录层的错误只映射到固定种类，不带出记录层的阶段或任何输入。 */
+    private static Code routeStore(PairedRouteStore.Error kind) {
+        switch (kind) {
+            case CORRUPT:
+                return Code.ROUTE_STORE_CORRUPT;
+            case LOCAL_KEY_UNAVAILABLE:
+                return Code.IDENTITY_UNAVAILABLE;
+            case LOCAL_KEY_CHANGED:
+                return Code.IDENTITY_CHANGED;
+            default:
+                // 目录不可用、读写失败、版本不受支持、本实例落后于磁盘、目标或端点格式不符。
+                return Code.ROUTE_STORE_UNAVAILABLE;
+        }
     }
 
     /**
@@ -426,7 +541,8 @@ public final class TrustedDial implements AutoCloseable {
      */
     private Failure refine(Failure failure, DeviceKey key, DeviceKeyPublic own, String id, Presence.Target target) {
         if (failure.code != Code.DIAL_FAILED && failure.code != Code.NEGOTIATION_FAILED
-                && failure.code != Code.PAIRING_CHANGED && failure.code != Code.STORE_UNAVAILABLE) {
+                && failure.code != Code.PAIRING_CHANGED && failure.code != Code.STORE_UNAVAILABLE
+                && failure.code != Code.ROUTE_MISSING && failure.code != Code.ROUTE_CHANGED) {
             return failure;
         }
         try {
