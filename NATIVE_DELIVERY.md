@@ -69,3 +69,11 @@ Gemini 只写 native/App.swift、native/InvitationUI.swift、android/src/MainAct
 
 - 两端升级后使用带最终签名确认的 VCP2。确认之前取消、断开或收到有效拒绝时不保存设备。确认以后若挑战交接或路由保存失败，保留已完成的本机配对，不能显示已在线。
 - 测试入口 LiveDial 使用 RouteEnrollment 申请和处理挑战、提交同意、查询及保存。正式控制器仍须接入配置的 HTTPS 服务、撤销清理、重新登记和已配对拨号。服务失效时仅允许重新协商直连。
+
+### 信令地址配置
+
+从项目根目录运行 `VC_SIGNAL_ENDPOINT=https://signal.example.test/v1 bash build-native.sh --rtc`。示例域名只用于离线打包检查。实际使用须提供已部署的 HTTPS 地址。地址公开可读，禁止包含凭据。回环测试服务不能直接用作公网服务。
+
+构建脚本将同一个规范地址写进 Apple 的 Info.plist 字段 `VCSignalEndpoint` 和 Android 的 `assets/SignalEndpoint.txt`。不设置变量时 Apple 不带该字段，Android 文件为空。显式非法地址会使构建失败。三端构建后自动从产物读取并对比。直接从 Xcode 构建时默认不配置。
+
+控制器只接受安装包内的配置。无配置时只做本地配对。设备已保存但登记未完成时不能标为在线或允许自动接听。撤销或忘记时清理该设备的本地路由，清理失败不得恢复信任。

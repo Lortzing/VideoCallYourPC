@@ -12,6 +12,8 @@ zxing="$zxing_dir/core-3.5.4.jar"
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/assets"
+python3 rtc/signal_config.py android "$tmp/assets/SignalEndpoint.txt"
 apk="$out/VideoCallYourPC.apk"
 sources=(android/src/*.java)
 libs=("$zxing")
@@ -38,7 +40,7 @@ javac --release 8 -classpath "$classpath" -d "$tmp/classes" "${sources[@]}"
 "$tools/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml -o "$tmp/app.apk"
 mkdir -p "$tmp/assets/zxing"
 cp "$zxing_dir/LICENSE" "$zxing_dir/NOTICE" "$tmp/assets/zxing/"
-(cd "$tmp" && zip -q app.apk classes.dex assets/zxing/{LICENSE,NOTICE})
+(cd "$tmp" && zip -q app.apk classes.dex assets/SignalEndpoint.txt assets/zxing/{LICENSE,NOTICE})
 if [[ -d "$tmp/lib" ]]; then
   (cd "$tmp" && zip -q -0 app.apk lib/*/*.so)
 fi

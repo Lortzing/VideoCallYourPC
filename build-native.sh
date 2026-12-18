@@ -10,8 +10,11 @@ case "${1:-}" in
   *) echo 'Usage: build-native.sh [--rtc]' >&2; exit 2 ;;
 esac
 apps="$PWD/.local/apps$suffix"
+mkdir -p "$apps"
+signal_plist="$apps/Signal.plist"
+python3 rtc/signal_config.py apple "$signal_plist"
 for sdk in macosx iphoneos; do
-  extra=(CODE_SIGNING_ALLOWED=NO)
+  extra=(CODE_SIGNING_ALLOWED=NO "INFOPLIST_FILE=$signal_plist")
   if [[ -n "$suffix" ]]; then
     if [[ $sdk == iphoneos ]]; then
       platform=ios; bundle="$apps/Release-iphoneos/VideoCallYourPC.app"
@@ -45,3 +48,4 @@ app="$apps/Release/VideoCallYourPC.app"
 codesign -s - --force "$app"
 codesign --verify --deep --strict "$app"
 android/build.sh "$@"
+python3 test/signal-config.py "${1:-default}"
