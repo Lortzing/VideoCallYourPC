@@ -52,7 +52,7 @@
 - 画面传输见 native/ScreenStream.swift、native/RTC/ScreenChannel.swift、android/src/ScreenReceiver.java 和 rtc/android/ScreenChannel.java。Swift 与 Java 必须一致拒绝跳号、重放、错位和越界。test/screen-stream.sh 的 Mac 来电测试不可调用 accept 或真实录屏。只准向 test/SDPPartner.swift 管道发送合成图像。
 - build-native.sh --rtc 和 test/rtc-apple.sh 共用 rtc/apple/extract.sh。Apple WebRTC 桥接位于 native/RTC，由编译器按 SDK 是否存在选择。保留默认 VC1 无 SDK 构建。勿将调试包或 SDK 提交到 Git。
 - Android 转屏由 MainActivity 处理，实际进入后台仍在 onStop 释放连接。android/build.sh 核验打包后的 configChanges。DirectPeer 收包队列按最大画面的分片数计算，保留独立字节上限。test/rtc-android.sh 覆盖暂停消费时整帧突发与超限关闭。
-- N03 业务回归用 `bash test/rendezvous-client.sh`。Swift 和 Java 客户端只在显式测试配置下允许回环 HTTP。test/LiveDial.swift 与 android/test/LiveDial.java 的管道仅引导临时公钥、回环服务位置和同步信号。协商必须经过真实 /v1，禁止把私钥、请求体或响应体写到日志。
+- N03 业务回归用 `bash test/rendezvous-client.sh`。Swift 和 Java 客户端只在显式测试配置下允许回环 HTTP。test/LiveDial.swift 与 android/test/LiveDial.java 的管道仅引导合成邀请、回环服务位置、带外核对摘要和同步信号。协商必须经过真实 /v1，禁止把私钥、请求体或响应体写到日志。
 - 一个配对使用一个 RendezvousFlow，Android 每次拨号创建独立 RendezvousDial。停止先使本地结果失效，收到的描述必须验签。换钥用宿主 replace(oldId,phoneKey) 关闭旧路由。禁止把登记、通道交接或出画面当作自动接听授权。
 - Mac 等待来电用 RendezvousFlow.waitForIncoming，双方等待签名描述用 waitForDescription。测试仅用注入时钟与隔离回环，覆盖退避、取消、撤销登记和截止时间。原生交接前核对 UI_REVIEW.md 与 GEMINI_UI_V2.md，演示状态不能直接作为授权。
 - 协商中途失败后对仍有效且可信的当前会话尝试签名挂断，禁止清理旧会话时下线整个路由。用 test/rendezvous-client.sh 覆盖手机取消和 Mac 已发 offer 后中止。
@@ -60,5 +60,5 @@
 - 配对控制器回归运行 bash test/pair-controller.sh，Android SDK 仅供编译，运行只用内存替身。test/pair-session.sh 独立验证两端先拒绝时，对方未操作也须两秒内退出，不能残留可信记录。
 - 第二批拨号回归在 test/rtc-android.sh 中运行 TrustedDialCheck，test/rtc-apk.py 检查 RTC 包包含 TrustedDial 且不含测试类。已配对拨号只加载原身份，标记缺失或改变必须中止，不在拨号流程补建。
 - test/rtc-apple.sh 的 --peer 通过 DirectPeer 驱动两端真实 SDK。仅在隔离回环二进制定义 RTC_PEER_LOOP，先筛选本地候选，禁止让未过滤的描述进入测试信令。保留停信令后合成帧逐字节核对、解码、确认和撤销检查。不可将测试编译条件用于 App。
-- 双签登记使用 test/presence.sh 和 test/rendezvous-client.sh。test/rtc-service.js --enroll 只接收合成 Mac 公钥。Swift 与 JVM 测试可以通过匿名管道共享合成挑战和期限，不能通过管道指定路由。拿到服务端分配的路由后仍要核对当前配对和身份，不能把路由当作来电授权。保留旧测试模式并与 enrollOnly 隔离。
+- 双签登记使用 test/presence.sh 和 test/rendezvous-client.sh。test/rtc-service.js --enroll 只接收合成 Mac 公钥。Swift 与 JVM 的 LiveDial 必须在 VCP2 双向确认后经同一加密配对通道交接登记挑战。测试管道仅引导合成邀请、回环位置、带外核对摘要和同步字节，禁止传递挑战、路由或描述。拿到服务端分配的路由后仍要核对当前配对和身份，不能把路由当作来电授权。保留旧测试模式并与 enrollOnly 隔离。
 - 路由存储回归运行 bash test/paired-routes.sh。test/rendezvous-client.sh 在临时目录保存合成登记路由，重新打开记录后再拨号。测试用的 HTTPS 名称仅作存储键，禁止请求该地址，HTTP 传输仅限隔离回环。不能将重新打开文件等同于整机或 App 重启，也不能把本地读到路由当作对端在线证明。

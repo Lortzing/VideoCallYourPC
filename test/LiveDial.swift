@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Network
 
 @main struct LiveDial {
     enum Failure: Error { case invalid }
@@ -22,35 +23,65 @@ import CryptoKit
             guard bytes.count < 256 else { throw Failure.invalid }
             try writer.write(contentsOf:Data([0,UInt8(bytes.count)]) + bytes)
         }
-        guard let phone = DeviceKeyPublic(x963:reader.readData(ofLength:65)) else { throw Failure.invalid }
-        let host = try RendezvousClientCheck.makeSide(role:.mac,key:P256.Signing.PrivateKey(),peerID:"android",
-            peerKey:phone,pairedAtMs:Int64(Date().timeIntervalSince1970*1000)-60000)
+        let key = try DeviceKey(label:RendezvousClientCheck.label,
+            store:RendezvousClientCheck.MemoryKeyStore(P256.Signing.PrivateKey()))
+        let local = try key.load()
+        let peers = try TrustedPeerStore(storage:RendezvousClientCheck.MemoryStorage())
+        let signer = PresenceSigner(role:.mac,localKey:local,key:key,peers:peers)
         let service = EnrollmentService()
         defer { _ = service.stop() }
-        let url = try service.start(mac:host.publicKey)
+        let url = try service.start(mac:local)
         let clock: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970*1000) }
-        let enroll = try EnrollmentClient(endpoint:url,signer:host.signer,target:host.target,
-            nowMs:clock,testLoopbackPort:UInt16(url.port!))
-        let ticket = try await enroll.challenge()
-        guard try await !enroll.agree(ticket), try await enroll.poll(ticket) == .pending else { throw Failure.invalid }
-        try writer.write(contentsOf:host.publicKey.x963)
+        let target: @Sendable (TrustedPeer) -> RendezvousTarget = { peer in
+            RendezvousTarget(peerID:peer.peerID,peerFingerprint:peer.fingerprint,pairedAtMs:peer.pairedAtMs)
+        }
+        let enrollment: @Sendable (TrustedPeer) throws -> EnrollmentClient = { peer in
+            try EnrollmentClient(endpoint:url,signer:signer,target:target(peer),
+                nowMs:clock,testLoopbackPort:UInt16(url.port!))
+        }
+        let slowProvider = CommandLine.arguments.contains("--slow-provider")
+        let invite = try PairingInvite(address:CommandLine.arguments[2])
+        let channel = PairingTransport(invite,role:.mac)
+        defer { channel.close() }
         try utf(url.absoluteString)
-        try utf(ticket.session)
-        try utf(String(ticket.expiresAtMs))
+        try utf(invite.text)
+        try await channel.listen(on:.any,timeout:6) { port in
+            writer.write(withUnsafeBytes(of:port.rawValue.bigEndian) { Data($0) })
+        }
+        let paired = try await PairingSession.runWithEnrollment(channel,key:key,store:peers,name:"Android",
+            nowMs:clock,provider:{ peer in
+                if slowProvider { try await Task.sleep(for:.milliseconds(5500)) }
+                let enroll = try enrollment(peer)
+                let ticket = try await enroll.challenge()
+                guard try await !enroll.agree(ticket), try await enroll.poll(ticket) == .pending else {
+                    throw Failure.invalid
+                }
+                return PairingSession.Ticket(session:ticket.session,expiresAtMs:ticket.expiresAtMs)
+            }) { code in
+                // Out-of-band synthetic comparison. Never part of a pairing or signaling frame.
+                guard reader.readData(ofLength:32) == Data(SHA256.hash(data:Data(code.utf8))) else {
+                    throw Failure.invalid
+                }
+                return code
+            }
+        guard let sent = paired.ticket else { throw Failure.invalid }
+        let ticket = EnrollmentChallenge(session:sent.session,expiresAtMs:sent.expiresAtMs)
+        let host = paired.peer
+        let enroll = try enrollment(host)
         try waitPeer()
         guard case .route(let allocated) = try await enroll.poll(ticket) else { throw Failure.invalid }
         // A synthetic HTTPS origin names the store entry only. No DNS or HTTPS request.
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:directory) }
-        let store = try PairedRouteStore(directory:directory,signer:host.signer)
-        try store.save(peerID:host.peerID,peerFingerprint:phone.fingerprint,pairedAtMs:host.pairedAtMs,
+        let store = try PairedRouteStore(directory:directory,signer:signer)
+        try store.save(peerID:host.peerID,peerFingerprint:host.fingerprint,pairedAtMs:host.pairedAtMs,
                        endpoint:URL(string:"https://Signal.test:443/v1")!,route:allocated)
-        let reopened = try PairedRouteStore(directory:directory,signer:host.signer)
-        guard let route = try reopened.route(peerID:host.peerID,peerFingerprint:phone.fingerprint,
+        let reopened = try PairedRouteStore(directory:directory,signer:signer)
+        guard let route = try reopened.route(peerID:host.peerID,peerFingerprint:host.fingerprint,
             pairedAtMs:host.pairedAtMs,endpoint:URL(string:"https://signal.test/v1")!), route == allocated
         else { throw Failure.invalid }
-        let client = try RendezvousClient(endpoint:url,routeID:route,signer:host.signer,
-            target:host.target,nowMs:clock,testLoopbackPort:UInt16(url.port!))
+        let client = try RendezvousClient(endpoint:url,routeID:route,signer:signer,
+            target:target(host),nowMs:clock,testLoopbackPort:UInt16(url.port!))
         let flow = RendezvousFlow(client)
         guard try await flow.poll() == .available else { throw Failure.invalid }
         try ready()
@@ -82,6 +113,6 @@ import CryptoKit
             try await Task.sleep(for:.milliseconds(5))
         }
         guard java.terminationStatus == 0 else { throw Failure.invalid }
-        print("Swift Mac / JVM phone dual-signed enrollment, route reload, HTTP dial, signed SDP, both hangups and stale offer rejection passed")
+        print("Swift Mac / JVM phone VCP2 challenge handoff, dual-signed enrollment, route reload, HTTP dial, signed SDP, both hangups and stale offer rejection passed")
     }
 }

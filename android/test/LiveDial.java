@@ -5,8 +5,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 
-// Only bootstrap keys, the enrollment challenge, test server location and synchronization bytes
-// travel through the pipe. Neither the route, SDP nor the dial id can use this path.
+// Only a synthetic invitation, ports, server location, comparison digest and synchronization bytes
+// travel through the pipe. No enrollment challenge, route, SDP or dial id can use this path.
 public final class LiveDial {
     private static void ready() throws IOException { System.out.write(1); System.out.flush(); }
     private static void waitPeer() throws IOException { if (System.in.read() != 1) throw new IOException(); }
@@ -22,19 +22,24 @@ public final class LiveDial {
     static void test(Path dir) throws Exception {
         DeviceKey key = new DeviceKey("synthetic",new DeviceKeyService(new DeviceKeyCheck.InMemoryBackend()));
         DeviceKeyPublic phone = key.create();
-        System.out.write(phone.x963());
-        System.out.flush();
         DataInputStream in = new DataInputStream(System.in);
-        byte[] raw = new byte[65];
-        in.readFully(raw);
-        DeviceKeyPublic mac = DeviceKeyPublic.parse(raw);
-        TrustedPeers peers = new TrustedPeers(dir.toFile());
-        long pairedAt = System.currentTimeMillis()-10000;
-        TrustedPeers.Peer record = peers.pair(mac,"Mac",pairedAt);
-        Presence.Target target = Presence.target(key,phone.x963(),peers,record.fingerprintHex(),raw,pairedAt);
         RendezvousClient.Endpoint endpoint = RendezvousClient.endpoint(in.readUTF(),true);
-        String session = in.readUTF();
-        long expiresAt = Long.parseLong(in.readUTF());
+        String invitation = in.readUTF();
+        int port = in.readUnsignedShort();
+        TrustedPeers peers = new TrustedPeers(dir.toFile());
+        PairingSession.Handoff paired = PairingSession.runWithEnrollment(
+            PairingTransport.loopbackForTest(3000,5000,15000),invitation,port,key,peers,"Mac",null,code -> {
+                byte[] digest = DeviceKeyPublic.sha256(code.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                System.out.write(digest,0,digest.length);
+                System.out.flush();
+                return code;
+            },System::currentTimeMillis);
+        if (paired.ticket() == null) throw new IOException();
+        TrustedPeers.Peer record = paired.peer();
+        Presence.Target target = Presence.target(key,phone.x963(),peers,record.fingerprintHex(),
+            record.publicKey().x963(),record.pairedAtMs());
+        String session = paired.ticket().session();
+        long expiresAt = paired.ticket().expiresAtMs();
         RendezvousClient.Enrollment enrollment = RendezvousClient.enrollment(endpoint,
             RendezvousClient.presenceEnrollmentSigner(key,peers,target,Presence.SYSTEM_CLOCK), Presence.SYSTEM_CLOCK);
         RendezvousClient.Enrollment.Result accepted = enrollment.agree(session,expiresAt);
