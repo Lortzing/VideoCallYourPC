@@ -26,7 +26,7 @@ case "${1:-}" in
     for abi in arm64-v8a armeabi-v7a x86 x86_64; do
       test -s "$tmp/lib/$abi/libjingle_peerconnection_so.so"
     done
-    sources+=(rtc/android/DirectRTC.java rtc/android/DirectPeer.java rtc/android/ScreenChannel.java)
+    sources+=(rtc/android/DirectRTC.java rtc/android/DirectPeer.java rtc/android/ScreenChannel.java rtc/android/TrustedDial.java)
     libs+=("$tmp/classes.jar")
     classpath="$classpath:$tmp/classes.jar"
     ;;

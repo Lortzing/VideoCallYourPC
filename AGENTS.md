@@ -58,3 +58,4 @@
 - 协商中途失败后对仍有效且可信的当前会话尝试签名挂断，禁止清理旧会话时下线整个路由。用 test/rendezvous-client.sh 覆盖手机取消和 Mac 已发 offer 后中止。
 - 到期回收由 mailbox.sweep → peer.active → tick → session.status 完成。test/rendezvous.js 分别覆盖到期后手机先 lookup 和 Mac 先 register，均不得依赖旧会话主动挂断。
 - 配对控制器回归运行 bash test/pair-controller.sh，Android SDK 仅供编译，运行只用内存替身。test/pair-session.sh 独立验证两端先拒绝时，对方未操作也须两秒内退出，不能残留可信记录。
+- 第二批拨号回归在 test/rtc-android.sh 中运行 TrustedDialCheck，test/rtc-apk.py 检查 RTC 包包含 TrustedDial 且不含测试类。已配对拨号只加载原身份，标记缺失或改变必须中止，不在拨号流程补建。

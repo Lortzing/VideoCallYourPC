@@ -32,7 +32,7 @@ with zipfile.ZipFile(apk) as package, zipfile.ZipFile(aar) as sdk:
             offset += 1
         names.add(dex[offset+1:dex.index(b"\0", offset+1)])
     prefix = b"Lcom/lortzing/videocall/"
-    for name in [prefix + b"DirectRTC;", prefix + b"DirectPeer;", prefix + b"ScreenChannel;", prefix + b"ScreenReceiver;", b"Lorg/webrtc/PeerConnection;"]:
+    for name in [prefix + b"TrustedDial;", prefix + b"DirectRTC;", prefix + b"DirectPeer;", prefix + b"ScreenChannel;", prefix + b"ScreenReceiver;", b"Lorg/webrtc/PeerConnection;"]:
         check(name in names, "missing class")
     check(not any(n.startswith(prefix) and (b"Check" in n or b"SDPPartner" in n)
                   for n in names), "test class")

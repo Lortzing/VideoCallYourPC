@@ -39,3 +39,7 @@ Gemini 只写 native/App.swift、native/InvitationUI.swift、android/src/MainAct
 1. Apple 将签名描述交换与 SDK 数据通道接到 ScreenChannel。Android 从选中电脑和已存身份进入 RendezvousDial。两端先用注入的测试路由验证，默认包不加载 WebRTC。
 2. 替换测试路由分配。双方证明持有已配对密钥后才能登记，按配对代次撤销，服务只交换信令。真实服务使用 HTTPS，禁止把测试公钥管道、手填路由或回环 HTTP 作为产品入口。
 3. Mac 只在身份和通道通过检查后响铃，手动接听前零采集。拒绝、超时、后台、挂断均释放本轮。手机收到首帧、解码、展示后依次确认，再断开信令复核通道独立性。
+
+### Android 拨号交接
+
+每次拨号创建独立 TrustedDial。调用 start 时传入选中的设备 id。ready 与 failed 在后台线程交付，取消先于交付提交时不会再回调。界面取消时立即结束等待。回到主线程后须再次核对当前拨号代次、选中设备和前台状态，过期 ready 必须关闭会话。ready 仅代表已交接，收到图像并解码显示后才能标为已出画面。
