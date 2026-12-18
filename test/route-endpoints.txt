@@ -1,0 +1,15 @@
+https://Signal.test:443/v1 https://signal.test/v1
+https://signal.test.:443/v1 https://signal.test./v1
+https://SIGNAL.test:8443/v1 https://signal.test:8443/v1
+https://[2001:DB8::2]:443/v1 https://[2001:db8::2]/v1
+https://[2001:db8::2]:8443/v1 https://[2001:db8::2]:8443/v1
+https://192.0.2.1:443/v1 https://192.0.2.1/v1
+https://[::1]/v1 https://[::1]/v1
+http://127.0.0.1:54321/v1 -
+https://signal.test:0/v1 -
+https://signal.test:65536/v1 -
+https://signal.test/v1/ -
+https://signal.test/v1?a=1 -
+https://signal.test/v1#fragment -
+https://name@signal.test/v1 -
+https://%73ignal.test/v1 -

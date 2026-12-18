@@ -41,10 +41,15 @@ public final class LiveDial {
         if (accepted.state() != RendezvousClient.Enrollment.State.AGREED || !accepted.complete()) throw new IOException();
         RendezvousClient.Enrollment.Result enrolled = enrollment.poll(session,expiresAt);
         if (enrolled.state() != RendezvousClient.Enrollment.State.ROUTE) throw new IOException();
-        String route = enrolled.route();
+        // The HTTPS name is a synthetic storage key only. Transport stays on loopback.
+        new PairedRouteStore(dir.toFile(),key,phone.x963(),peers)
+            .save(target,"https://Signal.test:443/v1",enrolled.route());
         ready();
         waitPeer();
         for (int round = 0; round < 2; ++round) {
+            String route = new PairedRouteStore(dir.toFile(),key,phone.x963(),peers)
+                .load(target,"https://signal.test/v1");
+            if (!enrolled.route().equals(route)) throw new IOException();
             RendezvousDial dial = new RendezvousDial(endpoint,route,key,peers,target,Presence.SYSTEM_CLOCK);
             if (dial.dial() != RendezvousClient.Kind.DIALED) throw new IOException();
             SignedDescription verifier = dial.verifier();

@@ -38,7 +38,17 @@ import CryptoKit
         try utf(ticket.session)
         try utf(String(ticket.expiresAtMs))
         try waitPeer()
-        guard case .route(let route) = try await enroll.poll(ticket) else { throw Failure.invalid }
+        guard case .route(let allocated) = try await enroll.poll(ticket) else { throw Failure.invalid }
+        // A synthetic HTTPS origin names the store entry only. No DNS or HTTPS request.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let store = try PairedRouteStore(directory:directory,signer:host.signer)
+        try store.save(peerID:host.peerID,peerFingerprint:phone.fingerprint,pairedAtMs:host.pairedAtMs,
+                       endpoint:URL(string:"https://Signal.test:443/v1")!,route:allocated)
+        let reopened = try PairedRouteStore(directory:directory,signer:host.signer)
+        guard let route = try reopened.route(peerID:host.peerID,peerFingerprint:phone.fingerprint,
+            pairedAtMs:host.pairedAtMs,endpoint:URL(string:"https://signal.test/v1")!), route == allocated
+        else { throw Failure.invalid }
         let client = try RendezvousClient(endpoint:url,routeID:route,signer:host.signer,
             target:host.target,nowMs:clock,testLoopbackPort:UInt16(url.port!))
         let flow = RendezvousFlow(client)
@@ -66,8 +76,12 @@ import CryptoKit
         try ready()
         try waitPeer()
         try await flow.withdraw()
-        java.waitUntilExit()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while java.isRunning {
+            guard ContinuousClock.now < deadline else { throw Failure.invalid }
+            try await Task.sleep(for:.milliseconds(5))
+        }
         guard java.terminationStatus == 0 else { throw Failure.invalid }
-        print("Swift Mac / JVM phone dual-signed enrollment, HTTP dial, signed SDP, both hangups and stale offer rejection passed")
+        print("Swift Mac / JVM phone dual-signed enrollment, route reload, HTTP dial, signed SDP, both hangups and stale offer rejection passed")
     }
 }

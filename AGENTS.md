@@ -61,3 +61,4 @@
 - 第二批拨号回归在 test/rtc-android.sh 中运行 TrustedDialCheck，test/rtc-apk.py 检查 RTC 包包含 TrustedDial 且不含测试类。已配对拨号只加载原身份，标记缺失或改变必须中止，不在拨号流程补建。
 - test/rtc-apple.sh 的 --peer 通过 DirectPeer 驱动两端真实 SDK。仅在隔离回环二进制定义 RTC_PEER_LOOP，先筛选本地候选，禁止让未过滤的描述进入测试信令。保留停信令后合成帧逐字节核对、解码、确认和撤销检查。不可将测试编译条件用于 App。
 - 双签登记使用 test/presence.sh 和 test/rendezvous-client.sh。test/rtc-service.js --enroll 只接收合成 Mac 公钥。Swift 与 JVM 测试可以通过匿名管道共享合成挑战和期限，不能通过管道指定路由。拿到服务端分配的路由后仍要核对当前配对和身份，不能把路由当作来电授权。保留旧测试模式并与 enrollOnly 隔离。
+- 路由存储回归运行 bash test/paired-routes.sh。test/rendezvous-client.sh 在临时目录保存合成登记路由，重新打开记录后再拨号。测试用的 HTTPS 名称仅作存储键，禁止请求该地址，HTTP 传输仅限隔离回环。不能将重新打开文件等同于整机或 App 重启，也不能把本地读到路由当作对端在线证明。
