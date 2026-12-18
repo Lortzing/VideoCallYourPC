@@ -17,7 +17,11 @@ java -Djdk.net.hosts.file=/dev/null -cp "$out/classes" com.lortzing.videocall.Ro
 sources=(native/{DeviceKey,TrustedPeers,SignalInput,DirectICE,Presence,SignedDescription,RendezvousClient,RendezvousFlow,PairedRouteStore,RouteEnrollment,Link,Pairing{Wire,Handshake,Registration,Transport,Session}}.swift)
 swiftc -DLOOPBACK -parse-as-library "${sources[@]}" test/RouteEnrollmentCheck.swift -o "$out/enroll"
 "$out/enroll"
-swiftc -DLOOPBACK -D RTC_LOOP -parse-as-library "${sources[@]}" native/PairingController.swift \
+sources+=(native/PairingController.swift native/TrustedRendezvous.swift)
+swiftc -DLOOPBACK -D RTC_LOOP -parse-as-library "${sources[@]}" \
+  test/{RendezvousClientCheck,TrustedRendezvousCheck}.swift -o "$out/trusted"
+"$out/trusted"
+swiftc -DLOOPBACK -D RTC_LOOP -parse-as-library "${sources[@]}" \
   test/{RendezvousClientCheck,RTCService,LiveDial}.swift -o "$out/live"
 for address in 127.0.0.1 ::1; do
   python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:],check=True,timeout=30)' "$out/live" "$out/classes" "$address"

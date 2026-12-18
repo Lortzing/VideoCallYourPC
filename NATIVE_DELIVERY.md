@@ -84,3 +84,11 @@ Gemini 只写 native/App.swift、native/InvitationUI.swift、android/src/MainAct
 ### Android 已存路由拨号
 
 RTC 版使用 `TrustedDial(directory, endpoint, factory, stunHost, stunPort)` 和 `start(id, listener)`。调用方只提供用户选择的设备编号和安装配置。路由文件缺失、与端点不匹配、配对时间失效均按路由不可用处理。拨号期间路由变化须关闭本轮。兼容构造器保留给包内测试，界面不得调用。
+
+### Apple 已存路由待机和拨号
+
+为选中的设备保留一个 `TrustedRendezvous` 实例。传入角色、设备编号、安装包的 HTTPS 端点、私有目录和已有设备密钥。Mac 调用 `standby()` 等待来电，手机调用 `dial()`。同一实例一次只处理一轮。发起时和交付前都会核对本机身份标记、对端指纹、配对时间和本地路由。
+
+交付前取消调用 `cancel()`。交付后由宿主持有会话，在接听和交给媒体连接前调用 `recheck()`，复核失败须关闭。结束时先关闭媒体连接，再等待会话的 `close()`。关闭时会先让在途请求退出，再尝试挂断和下线。Mac 在交付前失败或取消时查看入口的 `lastRelease`，交付后查看 `close()` 的返回值。收到 `offlineUnconfirmed` 时不能显示服务已确认下线。来电仍需单独检查接听授权和系统权限。
+
+`bash test/rendezvous-client.sh` 的控制器联调用 Swift Mac 待机和 JVM 手机拨号，覆盖两次独立呼叫。手机侧使用信令业务层。iPhone 拨号使用合成测试，尚未通过设备列表操作三端 App。

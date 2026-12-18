@@ -117,13 +117,39 @@ private struct EnrollmentLoop: RendezvousTransport {
         guard let route = try reopened.route(peerID:host.peerID,peerFingerprint:host.fingerprint,
             pairedAtMs:host.pairedAtMs,endpoint:origin), controllers || route == allocated
         else { throw Failure.invalid }
-        let client = try RendezvousClient(endpoint:url,routeID:route,signer:signer,
-            target:target(host),nowMs:clock,testLoopbackPort:UInt16(url.port!))
-        let flow = RendezvousFlow(client)
-        guard try await flow.poll() == .available else { throw Failure.invalid }
-        try ready()
-        try waitPeer()
-        let id = try await flow.waitForIncoming()
+        let owner = controllers ? try TrustedRendezvous(configuration:.init(role:.mac,
+            peerID:host.peerID, endpoint:origin, directory:directory, key:key, requestTimeout:3,
+            nowMs:clock, transport:EnrollmentLoop(origin:origin,loop:url))) : nil
+        // The first pause follows the signed registration. Release the phone only then.
+        @MainActor func incoming(_ owner: TrustedRendezvous) async throws -> TrustedRendezvousSession {
+            var announced = false
+            let current = try await owner.standby { delay in
+                if announced { try await Task.sleep(for:delay); return }
+                announced = true
+                try ready()
+                try waitPeer()
+            }
+            try await current.recheck()
+            return current
+        }
+        let first: TrustedRendezvousSession?
+        let flow: RendezvousFlow
+        let id: RendezvousCall
+        if let owner {
+            let current = try await incoming(owner)
+            first = current
+            flow = current.flow
+            id = current.call
+        } else {
+            first = nil
+            let client = try RendezvousClient(endpoint:url,routeID:route,signer:signer,
+                target:target(host),nowMs:clock,testLoopbackPort:UInt16(url.port!))
+            flow = RendezvousFlow(client)
+            guard try await flow.poll() == .available else { throw Failure.invalid }
+            try ready()
+            try waitPeer()
+            id = try await flow.waitForIncoming()
+        }
         guard try await flow.poll() == .waiting else { throw Failure.invalid }
         let sdp = RendezvousClientCheck.syntheticSDP(String(repeating:"11:",count:31)+"11",setup:"actpass",port:50001)
         try await flow.submit(sdp,for:id)
@@ -131,19 +157,28 @@ private struct EnrollmentLoop: RendezvousTransport {
         try waitPeer()
         guard try await flow.waitForDescription(id) == sdp.replacingOccurrences(of:"setup:actpass",with:"setup:active")
         else { throw Failure.invalid }
+        try await first?.recheck()
         try await flow.claim(id)
         try ready()
         try waitPeer()
         flow.invalidate()
-        guard try await flow.poll() == .available else { throw Failure.invalid }
+        if let owner, let first {
+            guard await first.close() == .released else { throw Failure.invalid }
+            let second = try await incoming(owner)
+            guard id != second.call else { throw Failure.invalid }
+            try await second.flow.submit(sdp,for:second.call)
+            guard await second.close() == .released else { throw Failure.invalid }
+        } else {
+            guard try await flow.poll() == .available else { throw Failure.invalid }
+            try ready()
+            try waitPeer()
+            guard case .incoming(let next) = try await flow.poll(), id != next else { throw Failure.invalid }
+            try await flow.submit(sdp,for:next)
+            try await flow.stop()
+        }
         try ready()
         try waitPeer()
-        guard case .incoming(let next) = try await flow.poll(), id != next else { throw Failure.invalid }
-        try await flow.submit(sdp,for:next)
-        try await flow.stop()
-        try ready()
-        try waitPeer()
-        try await flow.withdraw()
+        if !controllers { try await flow.withdraw() }
         let deadline = ContinuousClock.now + .seconds(5)
         while java.isRunning {
             guard ContinuousClock.now < deadline else { throw Failure.invalid }

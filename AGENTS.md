@@ -67,3 +67,4 @@
 - 配对控制器接入登记后，运行 bash test/pair-controller.sh 与 bash test/rendezvous-client.sh。保留 IPv4 和 IPv6 上的 --controllers 与直接协议两组联调。测试仅使用内存密钥和隔离回环，禁止在日志或测试管道中传递路由。已保存设备在等待挑战或登记时取消，必须保留配对。
 - 变异测试必须在 .local 下的独立源码副本中运行。不能临时改动共享源码再恢复，否则联合编译可能读取变异版本。
 - Android 已配对拨号只用 TrustedDial 的公开构造器，传私有目录、已配置的 HTTPS 地址、工厂和 STUN 配置。显式路由仅供包内兼容测试。bash test/rtc-android.sh 检查入口可见性、路由重读和交付前复核。
+- Apple 已配对待机和拨号用 TrustedRendezvous，每轮从私有目录加载身份、配对和已存路由。用 bash test/rendezvous-client.sh 检查取消、交付前复核、挂断与下线，保留两种地址族的 --controllers 联调。交付信令会话不能作为采集授权。

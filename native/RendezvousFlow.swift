@@ -16,6 +16,8 @@ import Foundation
     private var retired = [String:Int64]()
     private var description: SignedDescription?
     private var last: Int64 = 0
+    private var closed = false
+    private var idleWaiters: [CheckedContinuation<Void,Never>] = []
     private(set) var call: RendezvousCall?
 
     var role:PresenceRole { client.signer.role }
@@ -47,7 +49,13 @@ import Foundation
     private func perform<T>(_ operation:(UUID) async throws -> T) async throws -> T {
         guard !busy else { throw RendezvousError.busy }
         busy = true
-        defer { busy = false }
+        defer {
+            busy = false
+            // finish() may be waiting for this operation to leave.
+            let waiters = idleWaiters
+            idleWaiters = []
+            for waiter in waiters { waiter.resume() }
+        }
         let token = generation
         do {
             try check(token)
@@ -68,12 +76,13 @@ import Foundation
     }
 
     func dial() async throws -> RendezvousCall {
-        guard client.signer.role == .phone, call == nil else { throw RendezvousError.invalidRequest }
+        guard !closed, client.signer.role == .phone, call == nil else { throw RendezvousError.invalidRequest }
         return try await perform { token in
             guard case .dialed(let id) = try await client.dial() else { throw RendezvousError.malformedResponse }
             do { try check(token) } catch {
                 retired[id.session] = id.expiresAtMs
-                try? await hangup(id)
+                // The cancelled request must not cancel its own hangup.
+                await Task { try? await self.hangup(id) }.value
                 throw error
             }
             try bind(id)
@@ -82,7 +91,7 @@ import Foundation
     }
 
     func poll() async throws -> Event {
-        guard phase != .connected else { throw RendezvousError.invalidRequest }
+        guard !closed, phase != .connected else { throw RendezvousError.invalidRequest }
         return try await perform { try await snapshot($0) }
     }
 
@@ -91,7 +100,7 @@ import Foundation
     typealias Pause = @MainActor (Duration) async throws -> Void
 
     func waitForIncoming(pause:Pause = { try await Task.sleep(for:$0) }) async throws -> RendezvousCall {
-        guard role == .mac, call == nil else { throw RendezvousError.invalidRequest }
+        guard !closed, role == .mac, call == nil else { throw RendezvousError.invalidRequest }
         return try await perform { token in
             var delay = 1
             while true {
@@ -112,14 +121,14 @@ import Foundation
     }
 
     func withdraw() async throws {
-        guard role == .mac, call == nil else { throw RendezvousError.invalidRequest }
+        guard !closed, role == .mac, call == nil else { throw RendezvousError.invalidRequest }
         try await perform { _ in
             guard case .offline = try await client.goOffline() else { throw RendezvousError.malformedResponse }
         }
     }
 
     func waitForDescription(_ id:RendezvousCall, pause:Pause = { try await Task.sleep(for:$0) }) async throws -> String {
-        guard call == id, phase == (role == .mac ? .answer : .offer) else { throw RendezvousError.callMismatch }
+        guard !closed, call == id, phase == (role == .mac ? .answer : .offer) else { throw RendezvousError.callMismatch }
         return try await perform { token in
             var delay:Int64 = 250
             while true {
@@ -164,7 +173,7 @@ import Foundation
 
     func submit(_ sdp:String, for id:RendezvousCall) async throws {
         let mac = client.signer.role == .mac
-        guard id == call, let description, mac ? phase == .offer : phase == .answer
+        guard !closed, id == call, let description, mac ? phase == .offer : phase == .answer
         else { throw RendezvousError.callMismatch }
         try await perform { token in
             let packet = try description.send(sdp)
@@ -178,7 +187,7 @@ import Foundation
     // Recheck the server slot immediately before handing the verified channel
     // to the local call owner. Once handed off, media has no server dependency.
     func claim(_ id:RendezvousCall) async throws {
-        guard call == id, phase == .ready else { throw RendezvousError.callMismatch }
+        guard !closed, call == id, phase == .ready else { throw RendezvousError.callMismatch }
         try await perform { token in
             let result = try await (client.signer.role == .mac
                 ? client.register(expecting:id) : client.lookup(expecting:id))
@@ -190,7 +199,7 @@ import Foundation
     }
 
     func isCurrent(_ id:RendezvousCall) -> Bool {
-        guard phase == .connected, call == id else { return false }
+        guard !closed, phase == .connected, call == id else { return false }
         do { try check(generation); return true }
         catch { invalidate(); return false }
     }
@@ -215,6 +224,27 @@ import Foundation
         let old = call
         invalidate()
         if let old, old.expiresAtMs > (try client.clock()) { try await hangup(old) }
+    }
+
+    // Close this round for good: drop the current call (signed hangup while it is
+    // still valid), then take the Mac offline. Unlike withdraw() this does not go
+    // through perform's busy gate, so a poll or a wait for a description that is
+    // still parked cannot keep the Mac registered. In-flight work is invalidated
+    // first and allowed to exit before anything is sent, so a registration that
+    // was halfway through cannot land after the withdrawal. A closed flow never
+    // registers, polls, dials, submits or claims again; the next round needs a
+    // new flow. Throws when going offline was not confirmed.
+    func finish() async throws {
+        closed = true
+        let old = call
+        invalidate()
+        // Suspend, not spin: the parked operation may be waiting on the network.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void,Never>) in
+            if busy { idleWaiters.append(continuation) } else { continuation.resume() }
+        }
+        if let old, old.expiresAtMs > (try client.clock()) { try? await hangup(old) }
+        guard role == .mac else { return }
+        guard case .offline = try await client.goOffline() else { throw RendezvousError.malformedResponse }
     }
 
     private func hangup(_ id:RendezvousCall) async throws {
