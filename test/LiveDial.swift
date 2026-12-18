@@ -24,6 +24,8 @@ private struct EnrollmentLoop: RendezvousTransport {
         java.executableURL = URL(fileURLWithPath:"/usr/bin/java")
         java.arguments = ["-Djdk.net.hosts.file=/dev/null","-cp",CommandLine.arguments[1],
                           "com.lortzing.videocall.LiveDial"]
+        let controllers = CommandLine.arguments.contains("--controllers")
+        if controllers { java.arguments?.append("--controllers") }
         java.standardInput = input
         java.standardOutput = output
         try java.run()
@@ -41,7 +43,9 @@ private struct EnrollmentLoop: RendezvousTransport {
         let key = try DeviceKey(label:RendezvousClientCheck.label,
             store:RendezvousClientCheck.MemoryKeyStore(P256.Signing.PrivateKey()))
         let local = try key.load()
-        let peers = try TrustedPeerStore(storage:RendezvousClientCheck.MemoryStorage())
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let peers = try TrustedPeerStore(storage:PrivateFileTrustedPeerStorage(directory:directory))
         let signer = PresenceSigner(role:.mac,localKey:local,key:key,peers:peers)
         let service = EnrollmentService()
         defer { _ = service.stop() }
@@ -50,40 +54,68 @@ private struct EnrollmentLoop: RendezvousTransport {
         let target: @Sendable (TrustedPeer) -> RendezvousTarget = { peer in
             RendezvousTarget(peerID:peer.peerID,peerFingerprint:peer.fingerprint,pairedAtMs:peer.pairedAtMs)
         }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at:directory) }
-        let origin = URL(string:"https://Signal.test:443/v1")!
-        let workflow = try RouteEnrollment(role:.mac,endpoint:origin,directory:directory,key:key,
-            localKey:local,peers:peers,nowMs:clock,requestTimeout:3,
-            schedule:.init(attempts:20,initialDelayMs:25,maximumDelayMs:250),
-            transport:EnrollmentLoop(origin:origin,loop:url))
-        let provide = workflow.provider
-        let slowProvider = CommandLine.arguments.contains("--slow-provider")
-        let invite = try PairingInvite(address:CommandLine.arguments[2])
-        let channel = PairingTransport(invite,role:.mac)
-        defer { channel.close() }
+        let origin = URL(string:"https://signal.test/v1")!
         try utf(url.absoluteString)
-        try utf(invite.text)
-        try await channel.listen(on:.any,timeout:6) { port in
+        let host: TrustedPeer
+        var allocated: String?
+        if controllers {
+            let controller = PairingController(dependencies:.init(
+                deviceKey:{ key }, trustedStore:{ peers },
+                identityMarker:{ try PrivateFileTrustedPeerStorage(directory:directory,
+                    fileName:PairingController.markerFileName) },
+                channel:{ PairingTransport($0,role:$1) }, port:.any, limit:20,
+                sleep:PairingController.defaultSleep, signalEndpoint:{ .text("https://Signal.test:443/v1") },
+                directory:{ directory }, enrollmentTransport:EnrollmentLoop(origin:origin,loop:url)))
+            controller.listen(address:CommandLine.arguments[2],name:"Android")
+            while controller.busy && controller.invitation.isEmpty { try await Task.sleep(for:.milliseconds(5)) }
+            guard let port = controller.listeningPort else { throw Failure.invalid }
+            try utf(controller.invitation)
             writer.write(withUnsafeBytes(of:port.rawValue.bigEndian) { Data($0) })
-        }
-        let paired = try await PairingSession.runWithEnrollment(channel,key:key,store:peers,name:"Android",
-            nowMs:clock,provider:{ peer in
-                if slowProvider { try await Task.sleep(for:.milliseconds(5500)) }
-                return try await provide(peer)
-            }) { code in
-                // Out-of-band synthetic comparison. Never part of a pairing or signaling frame.
-                guard reader.readData(ofLength:32) == Data(SHA256.hash(data:Data(code.utf8))) else {
-                    throw Failure.invalid
-                }
-                return code
+            while controller.busy && controller.code.isEmpty { try await Task.sleep(for:.milliseconds(5)) }
+            guard !controller.code.isEmpty,
+                  reader.readData(ofLength:32) == Data(SHA256.hash(data:Data(controller.code.utf8)))
+            else { throw Failure.invalid }
+            controller.confirm()
+            try ready()
+            while controller.busy { try await Task.sleep(for:.milliseconds(5)) }
+            let restored = try TrustedPeerStore(storage:PrivateFileTrustedPeerStorage(directory:directory))
+            let records = try restored.trustedPeers()
+            guard records.count == 1, controller.peers.map({ $0.id }) == [records[0].peerID],
+                  controller.status == "配对完成，路由已保存" else { throw Failure.invalid }
+            host = records[0]
+        } else {
+            let workflow = try RouteEnrollment(role:.mac,endpoint:origin,directory:directory,key:key,
+                localKey:local,peers:peers,nowMs:clock,requestTimeout:3,
+                schedule:.init(attempts:20,initialDelayMs:25,maximumDelayMs:250),
+                transport:EnrollmentLoop(origin:origin,loop:url))
+            let provide = workflow.provider
+            let slowProvider = CommandLine.arguments.contains("--slow-provider")
+            let invite = try PairingInvite(address:CommandLine.arguments[2])
+            let channel = PairingTransport(invite,role:.mac)
+            defer { channel.close() }
+            try utf(invite.text)
+            try await channel.listen(on:.any,timeout:6) { port in
+                writer.write(withUnsafeBytes(of:port.rawValue.bigEndian) { Data($0) })
             }
-        let host = paired.peer
-        guard case .route(let allocated) = await workflow.complete(paired) else { throw Failure.invalid }
+            let paired = try await PairingSession.runWithEnrollment(channel,key:key,store:peers,name:"Android",
+                nowMs:clock,provider:{ peer in
+                    if slowProvider { try await Task.sleep(for:.milliseconds(5500)) }
+                    return try await provide(peer)
+                }) { code in
+                    // Out-of-band synthetic comparison. Never part of a pairing or signaling frame.
+                    guard reader.readData(ofLength:32) == Data(SHA256.hash(data:Data(code.utf8))) else {
+                        throw Failure.invalid
+                    }
+                    return code
+                }
+            host = paired.peer
+            guard case .route(let saved) = await workflow.complete(paired) else { throw Failure.invalid }
+            allocated = saved
+        }
         try waitPeer()
         let reopened = try PairedRouteStore(directory:directory,signer:signer)
         guard let route = try reopened.route(peerID:host.peerID,peerFingerprint:host.fingerprint,
-            pairedAtMs:host.pairedAtMs,endpoint:URL(string:"https://signal.test/v1")!), route == allocated
+            pairedAtMs:host.pairedAtMs,endpoint:origin), controllers || route == allocated
         else { throw Failure.invalid }
         let client = try RendezvousClient(endpoint:url,routeID:route,signer:signer,
             target:target(host),nowMs:clock,testLoopbackPort:UInt16(url.port!))
@@ -118,6 +150,7 @@ private struct EnrollmentLoop: RendezvousTransport {
             try await Task.sleep(for:.milliseconds(5))
         }
         guard java.terminationStatus == 0 else { throw Failure.invalid }
+        if controllers { print("Paired controllers and reopened trust records verified") }
         print("Swift Mac / JVM phone VCP2 challenge handoff, dual-signed enrollment, route reload, HTTP dial, signed SDP, both hangups and stale offer rejection passed")
     }
 }

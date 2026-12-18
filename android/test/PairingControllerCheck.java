@@ -1,8 +1,13 @@
 package com.lortzing.videocall;
 
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -15,16 +20,24 @@ import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
-// 手机配对业务层（PairingController + PairingSession）的 JVM 合成回归。
+// 手机配对业务层（PairingController + PairingSession + RouteEnrollment）的 JVM 合成回归。
+// 带登记的用例只用回环 /v1 替身：配置的 HTTPS 名称仅作路由记录的存储键，从不请求。
 // 只用临时目录、内存密钥、合成邀请和回环连接；不访问真实 Keystore、真实设备或网络，
 // 不输出邀请、核对码、密钥、指纹和记录内容，只报告固定的检查名和通过情况。
 //
@@ -45,6 +58,24 @@ public final class PairingControllerCheck {
     private static final String MAC_REJECTED = "电脑已取消配对，未保存";
     private static final String CONFIRMING = "已确认，正在完成配对…";
     private static final String REMOVED = "已移除这台电脑";
+    private static final String REMOVED_ROUTE_LEFT = "已移除这台电脑，本地路由未能清理";
+    private static final String SAVED_NO_ROUTE = "配对已保存，路由不可用";
+    private static final String SAVED_PENDING = "配对已保存，路由登记未完成";
+    private static final String SAVED_CANCELLED = "配对已保存，路由登记已取消";
+    private static final String SAVED_CANCELLING = "配对已保存，正在取消路由登记…";
+    private static final String SAVED_ENROLLING = "配对已保存，正在登记路由…";
+    private static final String SAVED_TIMEOUT = "配对已保存，路由登记已超时";
+    private static final String RECORD_CHANGED = "配对记录已变化，路由未登记";
+    private static final String CONFIG_INVALID = "安装包内的信令地址配置无效，无法配对";
+    private static final String CONFIG_UNREADABLE = "无法读取安装包内的信令地址配置，无法配对";
+    private static final String NOT_SAVED = "未保存";
+    private static final String ALREADY_PAIRED = "这台电脑已在配对列表中";
+    /** 合成的安装包配置：只作路由记录的存储键，测试从不请求这个地址。 */
+    private static final String CONFIG = "https://signal.example.test/v1";
+    private static final String CONFIG_ALT = "https://Signal.Example.Test:443/v1";
+    private static final String CONFIG_HOST = "signal.example.test";
+    private static final String SESSION = hex(random(32));
+    private static final String ROUTE = hex(random(32));
 
     private interface Scenario {
         void run() throws Exception;
@@ -67,6 +98,19 @@ public final class PairingControllerCheck {
             "peer-leaves-after-accepting",
             "normal-close-after-both-confirmed",
             "session-late-confirmation",
+            "config-default-plain",
+            "config-invalid-offline",
+            "enrolled-success-v4",
+            "enrolled-success-v6",
+            "enrolled-failures",
+            "enrolled-cancel",
+            "enrolled-timeout-close",
+            "enrolled-remove",
+            "route-undo",
+            "reentry-order",
+            "withheld-handoff-cancel",
+            "withheld-handoff-close",
+            "withheld-handoff-deadline",
         };
         Scenario[] scenarios = {
             PairingControllerCheck::productionConstructor,
@@ -84,9 +128,25 @@ public final class PairingControllerCheck {
             PairingControllerCheck::peerLeavesAfterAccepting,
             PairingControllerCheck::normalCloseAfterBothConfirmed,
             PairingControllerCheck::sessionLateConfirmation,
+            PairingControllerCheck::configDefaultPlain,
+            PairingControllerCheck::configInvalidOffline,
+            () -> enrolledSuccess(LOOPBACK_V4),
+            () -> enrolledSuccess(LOOPBACK_V6),
+            PairingControllerCheck::enrolledFailures,
+            PairingControllerCheck::enrolledCancel,
+            PairingControllerCheck::enrolledTimeoutClose,
+            PairingControllerCheck::enrolledRemove,
+            PairingControllerCheck::routeUndo,
+            PairingControllerCheck::reentryOrder,
+            () -> withheldHandoff("cancel"),
+            () -> withheldHandoff("close"),
+            () -> withheldHandoff("deadline"),
         };
+        // 可选参数：只运行名称里含有该文本的用例。
+        String only = args.length > 0 ? args[0] : "";
         int failed = 0;
         for (int index = 0; index < scenarios.length; index++) {
+            if (!names[index].contains(only)) continue;
             try {
                 scenarios[index].run();
                 System.out.println("ok   " + names[index]);
@@ -97,6 +157,14 @@ public final class PairingControllerCheck {
                 failed++;
                 System.out.println("FAIL " + names[index] + ": " + error.getClass().getSimpleName());
             }
+        }
+        // 每轮的监听线程、登记线程和工作线程都必须在用例结束后回收。
+        Thread.sleep(2500L);
+        try {
+            equal(0, watchersAlive(), "no pairing watch thread survives the run");
+        } catch (AssertionError error) {
+            failed++;
+            System.out.println("FAIL threads: " + error.getMessage());
         }
         System.out.println(failed == 0 ? "pairing controller checks passed"
             : "pairing controller checks failed: " + failed);
@@ -1233,10 +1301,13 @@ public final class PairingControllerCheck {
         private volatile boolean sawCode;
         private volatile boolean sawDone;
         private volatile boolean sawPair;
+        private final List<PairingController.State> seen =
+            Collections.synchronizedList(new ArrayList<PairingController.State>());
 
         @Override
         public void changed(PairingController.State state) {
             count.incrementAndGet();
+            seen.add(state);
             last = state;
             if (!state.code.isEmpty()) sawCode = true;
             if (DONE.equals(state.status)) sawDone = true;
@@ -1278,6 +1349,53 @@ public final class PairingControllerCheck {
         boolean sawPeers(int count) {
             return sawPair && last.peers.size() == count;
         }
+
+        /** 是否出现过提示恰好等于 text 的状态。 */
+        boolean sawAnyStatus(String text) {
+            synchronized (seen) {
+                for (PairingController.State state : seen) {
+                    if (text.equals(state.status)) return true;
+                }
+            }
+            return false;
+        }
+
+        /** 是否出现过提示里含有 text 的状态。 */
+        boolean sawText(String text) {
+            synchronized (seen) {
+                for (PairingController.State state : seen) {
+                    if (state.status.contains(text)) return true;
+                }
+            }
+            return false;
+        }
+
+        int indexOfStatus(String text) {
+            synchronized (seen) {
+                for (int index = 0; index < seen.size(); index++) {
+                    if (text.equals(seen.get(index).status)) return index;
+                }
+            }
+            return -1;
+        }
+
+        int lastIndexOfStatus(String text) {
+            synchronized (seen) {
+                for (int index = seen.size() - 1; index >= 0; index--) {
+                    if (text.equals(seen.get(index).status)) return index;
+                }
+            }
+            return -1;
+        }
+
+        int indexOfBusy() {
+            synchronized (seen) {
+                for (int index = 0; index < seen.size(); index++) {
+                    if (seen.get(index).busy) return index;
+                }
+            }
+            return -1;
+        }
     }
 
     private static final class ManualExpiry implements PairingController.Expiry {
@@ -1312,6 +1430,1290 @@ public final class PairingControllerCheck {
             Runnable task = pending;
             if (task != null && !cancelled) task.run();
         }
+
+        /** 期限任务已经开始执行、随后才被取消的情形：任务照常运行一次。 */
+        void fireRegardless() {
+            Runnable task = pending;
+            if (task != null) task.run();
+        }
+    }
+
+    // MARK: - 安装包配置与路由登记
+
+    /** 空文件和文件不存在都是未配置：保持普通配对；构造和 refresh 不读配置。 */
+    private static void configDefaultPlain() throws Exception {
+        for (int variant = 0; variant < 2; variant++) {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            Mac mac = new Mac(LOOPBACK_V4, "accept", null);
+            try {
+                final int kind = variant;
+                final int[] reads = {0};
+                PairingController.EndpointSource source = () -> {
+                    reads[0]++;
+                    if (kind == 0) return new byte[0];
+                    throw new java.io.FileNotFoundException("SignalEndpoint.txt");
+                };
+                PairingController controller = new PairingController(dir, recorder,
+                    () -> new DeviceKey(PairingController.IDENTITY_LABEL, new DeviceKeyService(backend)),
+                    () -> PairingTransport.loopbackForTest(3000, 5000, 10000), expiry, mac.port(), source,
+                    (endpoint, directory, key, localPublicKey, peers, clock) -> {
+                        throw new AssertionError("plain pairing must not enroll");
+                    }, new TestClock());
+                controller.refresh();
+                recorder.await(peers(0));
+                equal(0, reads[0], "refresh does not read the packaged configuration");
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                equal(1, reads[0], "the configuration is read once per join");
+                controller.confirm();
+                PairingController.State state = recorder.await(done(1));
+                equal(DONE, state.status, "plain pairing completes");
+                mac.expect("phone-accepted");
+                check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "plain pairing writes no route");
+                controller.close();
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                mac.close();
+                delete(dir);
+            }
+        }
+    }
+
+    /** 配置损坏或读不出来：拒绝配对，不连接、不建身份、不登记。 */
+    private static void configInvalidOffline() throws Exception {
+        String[][] invalid = {
+            {"plain-http", "http://127.0.0.1:9/v1"},
+            {"other-scheme", "ftp://signal.example.test/v1"},
+            {"scheme-case", "HTTPS://signal.example.test/v1"},
+            {"no-scheme", "signal.example.test/v1"},
+            {"scheme-only", "https:/signal.example.test/v1"},
+            {"protocol-relative", "//signal.example.test/v1"},
+            {"wrong-path", "https://signal.example.test/v2"},
+            {"no-path", "https://signal.example.test"},
+            {"path-suffix", "https://signal.example.test/v1/"},
+            {"dot-path", "https://signal.example.test/v1/../v1"},
+            {"credentials", "https://user:secret@signal.example.test/v1"},
+            {"query", "https://signal.example.test/v1?x=1"},
+            {"fragment", "https://signal.example.test/v1#f"},
+            {"newline", "https://signal.example.test/v1\n"},
+            {"trailing-space", "https://signal.example.test/v1 "},
+            {"leading-space", " https://signal.example.test/v1"},
+            {"nul", "https://signal.example.test/v1\0"},
+            {"port-zero", "https://signal.example.test:0/v1"},
+            {"port-range", "https://signal.example.test:99999/v1"},
+            {"percent-host", "https://signal.example.test%2f/v1"},
+            {"ipv6-brackets", "https://[::1/v1"},
+            {"non-ascii", "https://信号.example.test/v1"},
+        };
+        for (String[] entry : invalid) {
+            final byte[] content = entry[1].getBytes(StandardCharsets.UTF_8);
+            configRefused(entry[0], () -> content, CONFIG_INVALID);
+        }
+        // 大写协议名：打包脚本不会产生，按损坏处理。
+        final byte[] oversized = ("https://" + repeat("a", 2100) + ".test/v1").getBytes(StandardCharsets.US_ASCII);
+        configRefused("oversized", () -> oversized, CONFIG_INVALID);
+        configRefused("read-failure", () -> {
+            throw new IOException("unreadable");
+        }, CONFIG_UNREADABLE);
+        configRefused("read-crash", () -> {
+            throw new IllegalStateException("broken reader");
+        }, CONFIG_UNREADABLE);
+        configRefused("read-null", () -> null, CONFIG_UNREADABLE);
+    }
+
+    private static void configRefused(String label, PairingController.EndpointSource source, String expected)
+            throws Exception {
+        File dir = temp();
+        Mac mac = new Mac(LOOPBACK_V4, "accept", null);
+        try {
+            Recorder recorder = new Recorder();
+            ManualExpiry expiry = new ManualExpiry();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            PairingController controller = new PairingController(dir, recorder,
+                () -> new DeviceKey(PairingController.IDENTITY_LABEL, new DeviceKeyService(backend)),
+                () -> PairingTransport.loopbackForTest(3000, 5000, 10000), expiry, mac.port(), source,
+                (endpoint, directory, key, localPublicKey, peers, clock) -> {
+                    throw new AssertionError("a refused configuration must not enroll");
+                }, new TestClock());
+            controller.join(mac.invitation, "电脑");
+            PairingController.State state = recorder.await(status(expected));
+            check(!state.busy && state.code.isEmpty() && state.peers.isEmpty(), "refused state");
+            check(!mac.connected, "no connection is made");
+            check(backend.lookup(tag()) == DeviceKeyMatch.MISSING, "no identity is created");
+            check(!new File(dir, PairingController.IDENTITY_FILE).exists(), "no identity marker");
+            check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "no route record");
+            controller.confirm();
+            controller.cancel();
+            expiry.fire();
+            settle(recorder);
+            equal(expected, recorder.last().status, "late calls change nothing");
+            controller.close();
+            check(mac.failure == null, "mac double failed");
+        } catch (AssertionError error) {
+            throw new AssertionError(label + ": " + error.getMessage());
+        } finally {
+            mac.close();
+            delete(dir);
+        }
+    }
+
+    /** 有配置：确认 → 保存 → 交接挑战 → 登记 → 路由写盘；状态只报配对完成。 */
+    private static void enrolledSuccess(String address) throws Exception {
+        File dir = temp();
+        DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+        ManualExpiry expiry = new ManualExpiry();
+        Recorder recorder = new Recorder();
+        TestClock clock = new TestClock();
+        Mac mac = new Mac(address, "enroll", null);
+        StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+        try {
+            stub.openRound(SESSION, deadline(clock), ROUTE);
+            mac.handoff(SESSION, deadline(clock));
+            final String[] opened = {null};
+            PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                () -> CONFIG_ALT.getBytes(StandardCharsets.US_ASCII), clock,
+                (endpoint, directory, key, localPublicKey, peers, clockArg) -> {
+                    opened[0] = endpoint;
+                    return new RouteEnrollment(stub.url(), true, endpoint, directory, key, localPublicKey, peers,
+                        clockArg);
+                });
+            controller.refresh();
+            recorder.await(peers(0));
+            controller.join(mac.invitation, " 书房电脑 ");
+            PairingController.State state = recorder.await(prompt());
+            equal(mac.takeCode(), state.code, "both sides derive the same code");
+            controller.confirm();
+            state = recorder.await(done(1));
+            equal(DONE, state.status, "done status");
+            mac.expect("acked");
+            equal(CONFIG, opened[0], "the endpoint is canonical before it is used");
+            equal(1, stub.agrees.get(), "one agree");
+            equal(1, stub.polls.get(), "one poll");
+            equal(mac.id(), state.peers.get(0).id, "peer id is the mac fingerprint");
+            TrustedPeers.Peer saved = new TrustedPeers(dir).list().get(0);
+            equal(ROUTE, storedRoute(dir, backend, saved, CONFIG), "the route from the handoff is stored");
+            check(!expiry.scheduled(), "deadline disarmed once saved");
+            check(!recorder.sawText(CONFIG_HOST) && !recorder.sawText(ROUTE) && !recorder.sawText(SESSION)
+                && !recorder.sawText(mac.id()) && !recorder.sawText("http") && !recorder.sawText("v1"),
+                "status never shows the endpoint, route, session or fingerprint");
+            // 登记完成之后的取消没有效果。
+            controller.cancel();
+            settle(recorder);
+            equal(DONE, recorder.last().status, "cancel after completion has no effect");
+            equal(ROUTE, storedRoute(dir, backend, saved, CONFIG), "the route survives a late cancel");
+            controller.close();
+            check(mac.failure == null, "mac double failed");
+        } finally {
+            stub.close();
+            mac.close();
+            delete(dir);
+        }
+    }
+
+    /** 登记失败的各种原因：配对保留，状态区分路由不可用，路由不写盘。 */
+    private static void enrolledFailures() throws Exception {
+        // 电脑在最终确认后直接关闭，没有交接到挑战。
+        StubV1 silent = enrolledRound("no-handoff", "accept-then-close", 0L, null, false, null, SAVED_NO_ROUTE);
+        equal(0, silent.requests.get(), "no-handoff: nothing is sent");
+        // 电脑保持连接但始终不发交接帧：有限等待后放弃登记，配对保留。
+        StubV1 quiet = enrolledRound("silent-peer", "accept", 0L, null, false, null, SAVED_NO_ROUTE, 2000);
+        equal(0, quiet.requests.get(), "silent-peer: nothing is sent");
+        // 交接帧的期限已过期：手机不采用，也不发请求。
+        StubV1 expired = enrolledRound("expired-handoff", "enroll", -20000L, null, false, null, SAVED_NO_ROUTE);
+        equal(0, expired.requests.get(), "expired-handoff: nothing is sent");
+        // 电脑一侧始终没有同意：有限次轮询后仍未完成。
+        StubV1 pending = enrolledRound("pending", "enroll", 0L, stub -> stub.macAgreed = false, false, null,
+            SAVED_PENDING);
+        equal(RouteEnrollment.POLL_DELAYS_MS.length, pending.polls.get(), "pending: polls are bounded");
+        // /v1 明确拒绝。
+        StubV1 rejected = enrolledRound("rejected", "enroll", 0L,
+            stub -> stub.override = body -> Reply.status(400, "{\"error\":\"rejected\"}"), false, null,
+            SAVED_NO_ROUTE);
+        equal(1, rejected.requests.get(), "rejected: one request");
+        // 服务不可达。
+        enrolledRound("unreachable", "enroll", 0L, null, true, null, SAVED_NO_ROUTE);
+        // 路由记录文件损坏：写不进去，原文件不动。
+        enrolledRound("store-unavailable", "enroll", 0L, null, false, dir -> {
+            try {
+                Files.write(new File(dir, PairedRouteStore.FILE_NAME).toPath(),
+                    "broken".getBytes(StandardCharsets.US_ASCII));
+            } catch (IOException error) {
+                throw new IllegalStateException(error);
+            }
+        }, SAVED_NO_ROUTE);
+    }
+
+    /**
+     * 一轮带登记的配对，登记结果由电脑模式和替身决定。ticketOffsetMs 为 0 时交接帧期限正常，
+     * 其他值在正常期限上偏移；stopStub 在配对前关掉替身；prepare 在开始前改动目录。
+     * 返回替身，供调用方核对请求次数。
+     */
+    private static StubV1 enrolledRound(String label, String macMode, long ticketOffsetMs,
+                                         java.util.function.Consumer<StubV1> setup, boolean stopStub,
+                                         java.util.function.Consumer<File> prepare, String expected)
+            throws Exception {
+        return enrolledRound(label, macMode, ticketOffsetMs, setup, stopStub, prepare, expected, 10000);
+    }
+
+    /** readTimeoutMs 是配对通道的读超时：电脑迟迟不发下一帧时，手机在这个时间内放弃等待。 */
+    private static StubV1 enrolledRound(String label, String macMode, long ticketOffsetMs,
+                                         java.util.function.Consumer<StubV1> setup, boolean stopStub,
+                                         java.util.function.Consumer<File> prepare, String expected,
+                                         int readTimeoutMs) throws Exception {
+        File dir = temp();
+        DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+        ManualExpiry expiry = new ManualExpiry();
+        Recorder recorder = new Recorder();
+        TestClock clock = new TestClock();
+        Mac mac = new Mac(LOOPBACK_V4, macMode, null);
+        StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+        try {
+            stub.openRound(SESSION, deadline(clock), ROUTE);
+            mac.handoff(SESSION, deadline(clock) + ticketOffsetMs);
+            if (setup != null) setup.accept(stub);
+            if (prepare != null) prepare.accept(dir);
+            if (stopStub) stub.close();
+            PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock, readTimeoutMs);
+            controller.join(mac.invitation, "电脑");
+            recorder.await(prompt());
+            controller.confirm();
+            PairingController.State state = recorder.await(status(expected));
+            check(!state.busy && state.code.isEmpty(), label + ": idle after the outcome");
+            equal(1, state.peers.size(), label + ": the pairing is kept");
+            equal(1, diskCount(dir), label + ": one record on disk");
+            check(!recorder.sawText(NOT_SAVED), label + ": a saved pairing is never reported as unsaved");
+            if (prepare == null) {
+                check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), label + ": no route is stored");
+            } else {
+                check(Arrays.equals("broken".getBytes(StandardCharsets.US_ASCII),
+                    Files.readAllBytes(new File(dir, PairedRouteStore.FILE_NAME).toPath())),
+                    label + ": the damaged route record is untouched");
+            }
+            if (!macMode.equals("enroll") || ticketOffsetMs != 0L) {
+                check(!mac.acked, label + ": no receipt without a usable handoff");
+            } else {
+                check(mac.acked, label + ": the handoff was acknowledged");
+            }
+            controller.close();
+            check(mac.failure == null, label + ": mac double failed");
+            return stub;
+        } finally {
+            stub.close();
+            mac.close();
+            delete(dir);
+        }
+    }
+
+    /** 带登记的取消：确认前、交接等待中、登记开始前、退避中、路由在路上、完成后。 */
+    private static void enrolledCancel() throws Exception {
+        // 等待确认时取消：不保存，不登记。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                mac.handoff(SESSION, deadline(clock));
+                PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                controller.cancel();
+                PairingController.State state = recorder.await(status(CANCELLED));
+                check(!state.busy && state.code.isEmpty() && state.peers.isEmpty(), "cancel at the prompt");
+                mac.expect("rejected");
+                equal(0, diskCount(dir), "cancel at the prompt saves nothing");
+                check(!new TrustedPeers(dir).isTrusted(DeviceKeyPublic.parse(mac.x963)),
+                    "cancel at the prompt leaves no trusted record");
+                equal(0, stub.requests.get(), "cancel at the prompt enrolls nothing");
+                check(!recorder.sawAnyStatus(SAVED_ENROLLING), "cancel at the prompt never reports a saved pairing");
+                controller.close();
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                mac.close();
+                delete(dir);
+            }
+        }
+
+        // 配对已保存、登记尚未开始时取消：不发任何登记请求。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                mac.handoff(SESSION, deadline(clock));
+                CountDownLatch opened = new CountDownLatch(1);
+                CountDownLatch proceed = new CountDownLatch(1);
+                PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), clock,
+                    (endpoint, directory, key, localPublicKey, peers, clockArg) -> {
+                        opened.countDown();
+                        try {
+                            if (!proceed.await(WAIT_MS, TimeUnit.MILLISECONDS)) {
+                                throw new IllegalStateException("not released");
+                            }
+                        } catch (InterruptedException host) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(host);
+                        }
+                        return new RouteEnrollment(stub.url(), true, endpoint, directory, key, localPublicKey,
+                            peers, clockArg);
+                    });
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                controller.confirm();
+                check(opened.await(WAIT_MS, TimeUnit.MILLISECONDS), "enrollment opens after the pairing is saved");
+                controller.cancel();
+                recorder.await(status(SAVED_CANCELLING));
+                proceed.countDown();
+                PairingController.State state = recorder.await(status(SAVED_CANCELLED));
+                check(!state.busy && state.peers.size() == 1, "cancel before the round starts keeps the pairing");
+                equal(1, diskCount(dir), "cancel before the round starts keeps the record");
+                equal(0, stub.requests.get(), "cancel before the round starts sends nothing");
+                check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "no route is stored");
+                controller.close();
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                mac.close();
+                delete(dir);
+            }
+        }
+
+        // 退避等待中取消：立即结束，配对保留，路由不存。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                stub.macAgreed = false;
+                mac.handoff(SESSION, deadline(clock));
+                PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                controller.confirm();
+                awaitTrue(() -> stub.polls.get() >= 1, "the first poll");
+                long started = System.nanoTime();
+                controller.cancel();
+                PairingController.State state = recorder.await(status(SAVED_CANCELLED));
+                check(within(started, 2000L), "cancel during enrollment takes effect promptly");
+                check(recorder.sawAnyStatus(SAVED_CANCELLING), "cancel during enrollment is acknowledged");
+                check(!state.busy && state.peers.size() == 1, "cancel during enrollment keeps the pairing");
+                equal(1, diskCount(dir), "cancel during enrollment keeps the record");
+                check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "no route is stored");
+                expiry.fire();
+                settle(recorder);
+                equal(SAVED_CANCELLED, recorder.last().status, "the deadline no longer applies once saved");
+                controller.close();
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                mac.close();
+                delete(dir);
+            }
+        }
+
+        // 登记线程被宿主打断：按取消处理，配对保留，路由不存。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                stub.macAgreed = false;
+                mac.handoff(SESSION, deadline(clock));
+                PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                controller.confirm();
+                awaitTrue(() -> stub.polls.get() >= 1, "the first poll");
+                Thread worker = null;
+                for (Thread thread : Thread.getAllStackTraces().keySet()) {
+                    if (thread.isAlive() && thread.getName().equals("vc-pairing-join")) worker = thread;
+                }
+                check(worker != null, "the join worker is running");
+                worker.interrupt();
+                PairingController.State state = recorder.await(status(SAVED_CANCELLED));
+                check(!state.busy && state.peers.size() == 1, "an interrupted enrollment keeps the pairing");
+                equal(1, diskCount(dir), "an interrupted enrollment keeps the record");
+                check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "an interrupted enrollment stores no route");
+                check(!recorder.sawText(NOT_SAVED), "an interrupted enrollment never reports the pairing as unsaved");
+                controller.close();
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                mac.close();
+                delete(dir);
+            }
+        }
+
+        // 路由已经在路上时取消：迟到的路由不写盘，也不盖住下一轮的路由。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac first = new Mac(LOOPBACK_V4, "enroll", null);
+            Mac second = new Mac(LOOPBACK_V4, "enroll", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(first.x963), backend);
+            StubV1 other = new StubV1(clock, DeviceKeyPublic.parse(second.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                stub.holdSession = SESSION;
+                stub.hold = new CountDownLatch(1);
+                first.handoff(SESSION, deadline(clock));
+                PairingController controller = configured(dir, recorder, backend, expiry, first.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+                controller.join(first.invitation, "第一台");
+                recorder.await(prompt());
+                controller.confirm();
+                awaitTrue(() -> stub.holding, "the route response is held");
+                controller.cancel();
+                stub.hold.countDown();
+                PairingController.State state = recorder.await(status(SAVED_CANCELLED));
+                check(!state.busy && state.peers.size() == 1, "late route: the pairing is kept");
+                check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "late route: nothing is stored");
+
+                // 新的一轮（另一台电脑）照常登记；旧一轮的路由没有出现，也没有盖住新的。
+                other.openRound(SESSION, deadline(clock), ROUTE);
+                second.handoff(SESSION, deadline(clock));
+                PairingController next = configured(dir, recorder, backend, expiry, second.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), other, clock);
+                next.join(second.invitation, "第二台");
+                recorder.await(prompt());
+                next.confirm();
+                state = recorder.await(done(2));
+                second.expect("acked");
+                equal("PairedRouteStore[1 routes]", routeSummary(dir, backend), "only the newer round has a route");
+                for (TrustedPeers.Peer peer : new TrustedPeers(dir).list()) {
+                    String stored = storedRoute(dir, backend, peer, CONFIG);
+                    if (peer.fingerprintHex().equals(second.id())) equal(ROUTE, stored, "the newer route is stored");
+                    else equal(null, stored, "the cancelled round stored nothing");
+                }
+                next.close();
+                check(first.failure == null && second.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                other.close();
+                first.close();
+                second.close();
+                delete(dir);
+            }
+        }
+    }
+
+    /** 带登记的期限与关闭：提交点之前不保存，提交点之后只影响路由。 */
+    private static void enrolledTimeoutClose() throws Exception {
+        // 保存之后到期：期限不再撤回已保存的配对，登记照常完成。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                stub.holdSession = SESSION;
+                stub.hold = new CountDownLatch(1);
+                mac.handoff(SESSION, deadline(clock));
+                PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                controller.confirm();
+                recorder.await(status(SAVED_ENROLLING));
+                check(!expiry.scheduled(), "the deadline is disarmed once the pairing is saved");
+                awaitTrue(() -> stub.holding, "the route response is held");
+                expiry.fire();
+                settle(recorder);
+                equal(1, diskCount(dir), "a deadline after persistence keeps the saved pairing");
+                stub.hold.countDown();
+                PairingController.State state = recorder.await(done(1));
+                equal(DONE, state.status, "the enrollment completes after a late deadline");
+                equal(ROUTE, storedRoute(dir, backend, new TrustedPeers(dir).list().get(0), CONFIG),
+                    "the route is stored after a late deadline");
+                controller.close();
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                mac.close();
+                delete(dir);
+            }
+        }
+
+        // 登记期间关闭：不再回调；配对保留，路由不存。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                stub.macAgreed = false;
+                mac.handoff(SESSION, deadline(clock));
+                PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                controller.confirm();
+                awaitTrue(() -> stub.polls.get() >= 1, "the first poll");
+                controller.close();
+                int seen = recorder.count.get();
+                controller.confirm();
+                controller.cancel();
+                controller.refresh();
+                expiry.fire();
+                Thread.sleep(500L);
+                recorder.drain();
+                equal(seen, recorder.count.get(), "no callback after close during enrollment");
+                equal(1, diskCount(dir), "close during enrollment keeps the saved pairing");
+                check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "close during enrollment stores no route");
+                check(!recorder.sawText(NOT_SAVED), "close during enrollment never reports the pairing as unsaved");
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                mac.close();
+                delete(dir);
+            }
+        }
+
+        // 配对已保存、登记尚未开始时关闭：不发任何登记请求。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                mac.handoff(SESSION, deadline(clock));
+                CountDownLatch opened = new CountDownLatch(1);
+                CountDownLatch proceed = new CountDownLatch(1);
+                PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), clock,
+                    (endpoint, directory, key, localPublicKey, peers, clockArg) -> {
+                        opened.countDown();
+                        try {
+                            if (!proceed.await(WAIT_MS, TimeUnit.MILLISECONDS)) {
+                                throw new IllegalStateException("not released");
+                            }
+                        } catch (InterruptedException host) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(host);
+                        }
+                        return new RouteEnrollment(stub.url(), true, endpoint, directory, key, localPublicKey,
+                            peers, clockArg);
+                    });
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                controller.confirm();
+                check(opened.await(WAIT_MS, TimeUnit.MILLISECONDS), "enrollment opens after the pairing is saved");
+                controller.close();
+                int seen = recorder.count.get();
+                proceed.countDown();
+                Thread.sleep(500L);
+                recorder.drain();
+                equal(seen, recorder.count.get(), "no callback after close before the round starts");
+                equal(1, diskCount(dir), "close before the round starts keeps the saved pairing");
+                equal(0, stub.requests.get(), "close before the round starts sends nothing");
+                check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "no route is stored");
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                mac.close();
+                delete(dir);
+            }
+        }
+
+        // 提交点之前关闭（配对尚未写盘）：仍不保存，不登记。
+        {
+            File dir = temp();
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            ManualExpiry expiry = new ManualExpiry();
+            Recorder recorder = new Recorder();
+            TestClock clock = new TestClock();
+            Mac mac = new Mac(LOOPBACK_V4, "hold", null);
+            StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+            try {
+                stub.openRound(SESSION, deadline(clock), ROUTE);
+                mac.handoff(SESSION, deadline(clock));
+                PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                    () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+                controller.join(mac.invitation, "电脑");
+                recorder.await(prompt());
+                controller.confirm();
+                recorder.await(status(CONFIRMING));
+                equal(0, diskCount(dir), "nothing is written before both sides confirm");
+                controller.close();
+                int seen = recorder.count.get();
+                mac.release();
+                Thread.sleep(500L);
+                recorder.drain();
+                equal(seen, recorder.count.get(), "no callback after close before persistence");
+                equal(0, diskCount(dir), "close before persistence saves nothing");
+                equal(0, stub.requests.get(), "close before persistence enrolls nothing");
+                check(!recorder.sawAnyStatus(SAVED_ENROLLING), "close before persistence never reports a saved pairing");
+                check(mac.failure == null, "mac double failed");
+            } finally {
+                stub.close();
+                mac.close();
+                delete(dir);
+            }
+        }
+    }
+
+    /**
+     * 假电脑在最终确认之后暂扣交接帧（VCER1）。配对写盘并重开可信记录确认已可信之后，
+     * 取消、关闭或期限到点：通道立即关闭，不发登记请求，不留路由，已保存的设备保留。
+     * action 取 cancel、close、deadline。
+     */
+    private static void withheldHandoff(String action) throws Exception {
+        File dir = temp();
+        DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+        ManualExpiry expiry = new ManualExpiry();
+        Recorder recorder = new Recorder();
+        TestClock clock = new TestClock();
+        Mac mac = new Mac(LOOPBACK_V4, "enroll-withhold", null);
+        StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+        try {
+            stub.openRound(SESSION, deadline(clock), ROUTE);
+            mac.handoff(SESSION, deadline(clock));
+            PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+            controller.join(mac.invitation, "书房电脑");
+            recorder.await(prompt());
+            controller.confirm();
+
+            // 写盘成功即提交：控制器已报「已保存」，电脑还扣着交接帧，通道仍然开着。
+            recorder.await(status(SAVED_ENROLLING));
+            mac.expect("final-sent");
+            check(!mac.sawClose, "the channel is still open while the handoff frame is withheld");
+            check(!mac.acked, "no handoff frame has been sent");
+            // 重开可信记录：设备已在盘上且可信。
+            DeviceKeyPublic macKey = DeviceKeyPublic.parse(mac.x963);
+            TrustedPeers reopened = new TrustedPeers(dir);
+            check(reopened.isTrusted(macKey), "the reopened store trusts the mac");
+            equal(1, reopened.list().size(), "the reopened store has one record");
+            equal("书房电脑", reopened.find(macKey).name(), "the reopened record keeps the name");
+            equal(0, stub.requests.get(), "nothing is sent before the handoff frame arrives");
+            check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "no route before the handoff frame arrives");
+
+            long started = System.nanoTime();
+            int seen = recorder.count.get();
+            if (action.equals("cancel")) {
+                controller.cancel();
+                recorder.await(status(SAVED_CANCELLED));
+                check(recorder.sawAnyStatus(SAVED_CANCELLING), "cancel is acknowledged");
+            } else if (action.equals("close")) {
+                controller.close();
+            } else {
+                // 期限任务已经开始执行、随后才被取消：仍按到期处理，但只停止登记。
+                expiry.fireRegardless();
+                recorder.await(status(SAVED_TIMEOUT));
+            }
+            mac.expect("channel-closed");
+            check(mac.sawClose && mac.closeAt - started < 2_000_000_000L, "the channel is closed at once");
+            check(!mac.acked, "no handoff frame is sent or acknowledged");
+            Thread.sleep(300L);
+            recorder.drain();
+            equal(seen + (action.equals("close") ? 0 : 2), recorder.count.get(),
+                "only the stop and the outcome are reported, nothing afterwards");
+            equal(0, stub.requests.get(), "nothing is sent to the signaling service");
+            check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "no route is left");
+            TrustedPeers after = new TrustedPeers(dir);
+            check(after.isTrusted(macKey), "the saved device is kept");
+            equal(1, after.list().size(), "the saved record is kept");
+            equal("书房电脑", after.find(macKey).name(), "the saved record keeps the name");
+            check(!recorder.sawText(NOT_SAVED), "the saved pairing is never reported as unsaved");
+            check(!recorder.sawAnyStatus(DONE), "a stopped enrollment never reports completion");
+            if (!action.equals("close")) {
+                PairingController.State last = recorder.last();
+                check(!last.busy && last.peers.size() == 1, "idle with the saved device listed");
+                equal(mac.id(), last.peers.get(0).id, "the listed device is the mac");
+                controller.close();
+            }
+            check(mac.failure == null, "mac double failed");
+        } finally {
+            stub.close();
+            mac.close();
+            delete(dir);
+        }
+    }
+
+    /** 移除后清理本地路由；清理失败不恢复信任；旧路由不随重新配对复活。 */
+    private static void enrolledRemove() throws Exception {
+        File dir = temp();
+        DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+        ManualExpiry expiry = new ManualExpiry();
+        Recorder recorder = new Recorder();
+        TestClock clock = new TestClock();
+        Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+        StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+        try {
+            stub.openRound(SESSION, deadline(clock), ROUTE);
+            mac.handoff(SESSION, deadline(clock));
+            PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+            controller.join(mac.invitation, "书房电脑");
+            recorder.await(prompt());
+            controller.confirm();
+            recorder.await(done(1));
+            equal("PairedRouteStore[1 routes]", routeSummary(dir, backend), "one route before removal");
+
+            // 未知指纹：不动任何记录。
+            controller.remove("0000");
+            recorder.await(status("未找到这台电脑"));
+            equal("PairedRouteStore[1 routes]", routeSummary(dir, backend), "unknown id keeps the route");
+
+            controller.remove(mac.id());
+            PairingController.State state = recorder.await(status(REMOVED));
+            check(!state.busy && state.peers.isEmpty(), "removed state");
+            equal(0, diskCount(dir), "the record is gone");
+            equal("PairedRouteStore[0 routes]", routeSummary(dir, backend), "the local route is cleaned");
+            controller.close();
+
+            // 同一把钥匙重新普通配对：旧路由不能复活。
+            Mac again = new Mac(LOOPBACK_V4, "accept", mac.key);
+            try {
+                Recorder plain = new Recorder();
+                PairingController next = controller(dir, plain, backend, new ManualExpiry(), again.port());
+                next.join(again.invitation, "书房电脑");
+                plain.await(prompt());
+                next.confirm();
+                plain.await(done(1));
+                equal(1, diskCount(dir), "the new pairing is saved");
+                equal(null, storedRoute(dir, backend, new TrustedPeers(dir).list().get(0), CONFIG),
+                    "the old route does not come back with the new pairing");
+                next.close();
+                check(again.failure == null, "mac double failed");
+            } finally {
+                again.close();
+            }
+        } finally {
+            stub.close();
+            mac.close();
+            delete(dir);
+        }
+
+        // 路由记录损坏：清理失败，只报告失败，不恢复信任。
+        File broken = temp();
+        DeviceKeyCheck.InMemoryBackend brokenBackend = new DeviceKeyCheck.InMemoryBackend();
+        ManualExpiry brokenExpiry = new ManualExpiry();
+        Recorder brokenRecorder = new Recorder();
+        TestClock brokenClock = new TestClock();
+        Mac brokenMac = new Mac(LOOPBACK_V4, "enroll", null);
+        StubV1 brokenStub = new StubV1(brokenClock, DeviceKeyPublic.parse(brokenMac.x963), brokenBackend);
+        try {
+            brokenStub.openRound(SESSION, deadline(brokenClock), ROUTE);
+            brokenMac.handoff(SESSION, deadline(brokenClock));
+            PairingController controller = configured(broken, brokenRecorder, brokenBackend, brokenExpiry,
+                brokenMac.port(), () -> CONFIG.getBytes(StandardCharsets.US_ASCII), brokenStub, brokenClock);
+            controller.join(brokenMac.invitation, "书房电脑");
+            brokenRecorder.await(prompt());
+            controller.confirm();
+            brokenRecorder.await(done(1));
+            Files.write(new File(broken, PairedRouteStore.FILE_NAME).toPath(),
+                "broken".getBytes(StandardCharsets.US_ASCII));
+            controller.remove(brokenMac.id());
+            PairingController.State state = brokenRecorder.await(status(REMOVED_ROUTE_LEFT));
+            check(state.peers.isEmpty(), "failed cleanup still removes the peer");
+            equal(0, diskCount(broken), "failed cleanup keeps the record removed");
+            check(Arrays.equals("broken".getBytes(StandardCharsets.US_ASCII),
+                Files.readAllBytes(new File(broken, PairedRouteStore.FILE_NAME).toPath())),
+                "failed cleanup leaves the damaged file untouched");
+            controller.refresh();
+            settle(brokenRecorder);
+            check(brokenRecorder.last().peers.isEmpty(), "refresh does not bring the peer back");
+            equal(0, diskCount(broken), "failed cleanup never restores trust");
+            controller.close();
+            check(brokenMac.failure == null, "mac double failed");
+        } finally {
+            brokenStub.close();
+            brokenMac.close();
+            delete(broken);
+        }
+
+        // 登记期间（路由应答还在路上）移除这台电脑：路由不保留，移除结果不被说成已保存。
+        File during = temp();
+        DeviceKeyCheck.InMemoryBackend duringBackend = new DeviceKeyCheck.InMemoryBackend();
+        ManualExpiry duringExpiry = new ManualExpiry();
+        Recorder duringRecorder = new Recorder();
+        TestClock duringClock = new TestClock();
+        Mac duringMac = new Mac(LOOPBACK_V4, "enroll", null);
+        StubV1 duringStub = new StubV1(duringClock, DeviceKeyPublic.parse(duringMac.x963), duringBackend);
+        try {
+            duringStub.openRound(SESSION, deadline(duringClock), ROUTE);
+            duringStub.holdSession = SESSION;
+            duringStub.hold = new CountDownLatch(1);
+            duringMac.handoff(SESSION, deadline(duringClock));
+            PairingController controller = configured(during, duringRecorder, duringBackend, duringExpiry,
+                duringMac.port(), () -> CONFIG.getBytes(StandardCharsets.US_ASCII), duringStub, duringClock);
+            controller.join(duringMac.invitation, "书房电脑");
+            duringRecorder.await(prompt());
+            controller.confirm();
+            awaitTrue(() -> duringStub.holding, "the route response is held");
+            controller.remove(duringMac.id());
+            duringRecorder.await(status(REMOVED));
+            duringStub.hold.countDown();
+            PairingController.State state = duringRecorder.await(status(RECORD_CHANGED));
+            check(!state.busy && state.peers.isEmpty(), "removal during enrollment: the peer stays removed");
+            equal(0, diskCount(during), "removal during enrollment: the record stays removed");
+            check(!new File(during, PairedRouteStore.FILE_NAME).exists(),
+                "removal during enrollment: no route is kept for a removed peer");
+            check(!duringRecorder.sawText(NOT_SAVED),
+                "removal during enrollment: the saved pairing is never reported as unsaved");
+            controller.close();
+            check(duringMac.failure == null, "mac double failed");
+        } finally {
+            duringStub.close();
+            duringMac.close();
+            delete(during);
+        }
+    }
+
+    /** 撤回路由只动本轮这一代配对的记录。 */
+    private static void routeUndo() throws Exception {
+        File dir = temp();
+        try {
+            DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+            DeviceKey key = new DeviceKey(PairingController.IDENTITY_LABEL, new DeviceKeyService(backend));
+            DeviceKeyPublic own = key.create();
+            TrustedPeers store = new TrustedPeers(dir);
+            DeviceKeyPublic first = DeviceKeyPublic.parse(
+                DeviceKeyCheck.InMemoryBackend.x963((ECPublicKey) softwareKey().getPublic()));
+            DeviceKeyPublic second = DeviceKeyPublic.parse(
+                DeviceKeyCheck.InMemoryBackend.x963((ECPublicKey) softwareKey().getPublic()));
+            TrustedPeers.Peer one = store.pair(first, "A", 1000L);
+            TrustedPeers.Peer two = store.pair(second, "B", 2000L);
+            String routeA = hex(random(32));
+            String routeB = hex(random(32));
+
+            // 别的记录、别的端点：不动。
+            saveRoute(dir, key, own, one, CONFIG, routeA);
+            saveRoute(dir, key, own, two, CONFIG, routeB);
+            check(PairingController.dropRoute(dir, key, own.x963(), one, CONFIG, routeA),
+                "withdrawing this round's route succeeds");
+            equal("PairedRouteStore[1 routes]", routeSummary(dir, backend), "only this round's route is removed");
+            equal(routeB, loadRoute(dir, key, own, two, CONFIG), "the other route stays");
+
+            // 同一代配对、但路由已由别处更新：不碰。
+            saveRoute(dir, key, own, one, CONFIG, routeB);
+            check(PairingController.dropRoute(dir, key, own.x963(), one, CONFIG, routeA),
+                "a stale route value is not withdrawn");
+            equal(routeB, loadRoute(dir, key, own, one, CONFIG), "a newer route for the same pairing is kept");
+
+            // 同一把钥匙后来重新配对：旧轮次的撤回不能删掉新路由。
+            TrustedPeers reopened = new TrustedPeers(dir);
+            reopened.revoke(first, 3000L);
+            TrustedPeers.Peer renewed = reopened.repair(first, "A2", 4000L);
+            saveRoute(dir, key, own, renewed, CONFIG, routeA);
+            check(PairingController.dropRoute(dir, key, own.x963(), one, CONFIG, routeA),
+                "withdrawing an older round succeeds");
+            equal(routeA, loadRoute(dir, key, own, renewed, CONFIG), "the newer generation's route is intact");
+            equal("A2", new TrustedPeers(dir).find(first).name(), "the newer record is intact");
+
+            // 对端已忘记：残留记录不可用，直接清掉。
+            new TrustedPeers(dir).forget(second);
+            check(PairingController.dropRoute(dir, key, own.x963(), two, CONFIG, routeB),
+                "withdrawing for a forgotten peer succeeds");
+            equal("PairedRouteStore[1 routes]", routeSummary(dir, backend), "the forgotten peer's route is removed");
+
+            // 记录读不出时只报告失败，不改文件。
+            byte[] content = Files.readAllBytes(new File(dir, PairedRouteStore.FILE_NAME).toPath());
+            Files.write(new File(dir, PairedRouteStore.FILE_NAME).toPath(),
+                "broken".getBytes(StandardCharsets.US_ASCII));
+            check(!PairingController.dropRoute(dir, key, own.x963(), one, CONFIG, routeA),
+                "withdrawal reports failure on an unreadable route record");
+            check(Arrays.equals("broken".getBytes(StandardCharsets.US_ASCII),
+                Files.readAllBytes(new File(dir, PairedRouteStore.FILE_NAME).toPath())),
+                "unreadable route record is untouched");
+            Files.write(new File(dir, PairedRouteStore.FILE_NAME).toPath(), content);
+        } finally {
+            delete(dir);
+        }
+    }
+
+    /** 重入：旧一轮的结局先于新一轮的提示；旧一轮的结果不会盖住新一轮。 */
+    private static void reentryOrder() throws Exception {
+        File dir = temp();
+        DeviceKeyCheck.InMemoryBackend backend = new DeviceKeyCheck.InMemoryBackend();
+        ManualExpiry expiry = new ManualExpiry();
+        Recorder recorder = new Recorder();
+        TestClock clock = new TestClock();
+        // 同一台电脑先后两轮：第一轮保存但登记被拒，第二轮因已在列表中而结束。
+        Mac mac = new Mac(LOOPBACK_V4, "enroll", null);
+        StubV1 stub = new StubV1(clock, DeviceKeyPublic.parse(mac.x963), backend);
+        try {
+            mac.serve(2);
+            stub.openRound(SESSION, deadline(clock), ROUTE);
+            stub.override = body -> Reply.status(400, "{\"error\":\"rejected\"}");
+            mac.handoff(SESSION, deadline(clock));
+            PairingController controller = configured(dir, recorder, backend, expiry, mac.port(),
+                () -> CONFIG.getBytes(StandardCharsets.US_ASCII), stub, clock);
+            controller.join(mac.invitation, "书房电脑");
+            recorder.await(prompt());
+            controller.confirm();
+            recorder.await(status(SAVED_NO_ROUTE));
+            int oldOutcome = recorder.indexOfStatus(SAVED_NO_ROUTE);
+
+            // 上一轮刚结束就发起下一轮：旧一轮的结局排在新一轮的第一个状态之前，且只出现一次。
+            controller.join(mac.invitation, "书房电脑");
+            recorder.await(prompt());
+            controller.confirm();
+            recorder.await(status(ALREADY_PAIRED));
+            settle(recorder);
+            int lastOld = recorder.lastIndexOfStatus(SAVED_NO_ROUTE);
+            int firstNewBusy = -1;
+            synchronized (recorder.seen) {
+                for (int index = oldOutcome + 1; index < recorder.seen.size(); index++) {
+                    if (recorder.seen.get(index).busy) {
+                        firstNewBusy = index;
+                        break;
+                    }
+                }
+            }
+            check(oldOutcome >= 0 && firstNewBusy > oldOutcome, "the new round reports a busy state after the old outcome");
+            check(lastOld == oldOutcome, "the old round reports its outcome once, before the new round");
+            equal(ALREADY_PAIRED, recorder.last().status, "the new round ends with its own outcome");
+            equal(1, diskCount(dir), "only the first pairing is saved");
+            equal(1, stub.requests.get(), "the second round never enrolls");
+            check(!new File(dir, PairedRouteStore.FILE_NAME).exists(), "no route from either round");
+            controller.close();
+            check(mac.failure == null, "mac double failed");
+        } finally {
+            stub.close();
+            mac.close();
+            delete(dir);
+        }
+    }
+
+    private static void saveRoute(File dir, DeviceKey key, DeviceKeyPublic own, TrustedPeers.Peer peer,
+                                  String endpoint, String route) throws Exception {
+        TrustedPeers peers = new TrustedPeers(dir);
+        new PairedRouteStore(dir, key, own.x963(), peers).save(Presence.target(key, own.x963(), peers,
+            peer.fingerprintHex(), peer.publicKey().x963(), peer.pairedAtMs()), endpoint, route);
+    }
+
+    private static String loadRoute(File dir, DeviceKey key, DeviceKeyPublic own, TrustedPeers.Peer peer,
+                                    String endpoint) throws Exception {
+        TrustedPeers peers = new TrustedPeers(dir);
+        return new PairedRouteStore(dir, key, own.x963(), peers).load(Presence.target(key, own.x963(), peers,
+            peer.fingerprintHex(), peer.publicKey().x963(), peer.pairedAtMs()), endpoint);
+    }
+
+    private static PairingController configured(File dir, Recorder recorder,
+                                                DeviceKeyCheck.InMemoryBackend backend, ManualExpiry expiry,
+                                                int port, PairingController.EndpointSource source, StubV1 stub,
+                                                Presence.Clock clock) {
+        return configured(dir, recorder, backend, expiry, port, source, stub, clock, 10000);
+    }
+
+    private static PairingController configured(File dir, Recorder recorder,
+                                                DeviceKeyCheck.InMemoryBackend backend, ManualExpiry expiry,
+                                                int port, PairingController.EndpointSource source, StubV1 stub,
+                                                Presence.Clock clock, int readTimeoutMs) {
+        return configured(dir, recorder, backend, expiry, port, source, clock, readTimeoutMs,
+            (endpoint, directory, key, localPublicKey, peers, clockArg) ->
+                new RouteEnrollment(stub.url(), true, endpoint, directory, key, localPublicKey, peers, clockArg));
+    }
+
+    private static PairingController configured(File dir, Recorder recorder,
+                                                DeviceKeyCheck.InMemoryBackend backend, ManualExpiry expiry,
+                                                int port, PairingController.EndpointSource source,
+                                                Presence.Clock clock,
+                                                PairingController.EnrollmentSource enrollments) {
+        return configured(dir, recorder, backend, expiry, port, source, clock, 10000, enrollments);
+    }
+
+    private static PairingController configured(File dir, Recorder recorder,
+                                                DeviceKeyCheck.InMemoryBackend backend, ManualExpiry expiry,
+                                                int port, PairingController.EndpointSource source,
+                                                Presence.Clock clock, int readTimeoutMs,
+                                                PairingController.EnrollmentSource enrollments) {
+        return new PairingController(dir, recorder,
+            () -> new DeviceKey(PairingController.IDENTITY_LABEL, new DeviceKeyService(backend)),
+            () -> PairingTransport.loopbackForTest(3000, 5000, readTimeoutMs), expiry, port, source, enrollments,
+            clock);
+    }
+
+    private static long deadline(TestClock clock) {
+        return clock.value + PairingSession.ENROLL_TTL_MS;
+    }
+
+    private static String storedRoute(File dir, DeviceKeyCheck.InMemoryBackend backend, TrustedPeers.Peer saved,
+                                      String endpoint) throws Exception {
+        DeviceKey key = new DeviceKey(PairingController.IDENTITY_LABEL, new DeviceKeyService(backend));
+        DeviceKeyPublic own = key.load();
+        return loadRoute(dir, key, own, saved, endpoint);
+    }
+
+    private static String routeSummary(File dir, DeviceKeyCheck.InMemoryBackend backend) throws Exception {
+        DeviceKey key = new DeviceKey(PairingController.IDENTITY_LABEL, new DeviceKeyService(backend));
+        DeviceKeyPublic own = key.load();
+        return new PairedRouteStore(dir, key, own.x963(), new TrustedPeers(dir)).toString();
+    }
+
+    private static boolean onDisk(File dir, int count) {
+        try {
+            return diskCount(dir) == count;
+        } catch (TrustedPeersException error) {
+            return false;
+        }
+    }
+
+    private static void awaitTrue(java.util.function.BooleanSupplier condition, String label)
+            throws InterruptedException {
+        long until = System.currentTimeMillis() + WAIT_MS;
+        while (!condition.getAsBoolean()) {
+            if (System.currentTimeMillis() > until) throw new AssertionError("timed out waiting for " + label);
+            Thread.sleep(10L);
+        }
+    }
+
+    /** 注入时钟：固定在测试开始时，不随真实时间前进。 */
+    private static final class TestClock implements Presence.Clock {
+        volatile long value = 1_700_000_000_000L;
+
+        @Override
+        public long nowMs() {
+            return value;
+        }
+    }
+
+    private static final class Reply {
+        final int status;
+        final String json;
+
+        private Reply(int status, String json) {
+            this.status = status;
+            this.json = json;
+        }
+
+        static Reply ok(String json) {
+            return new Reply(200, json);
+        }
+
+        static Reply status(int status, String json) {
+            return new Reply(status, json);
+        }
+    }
+
+    /**
+     * 回环 /v1 替身：按 direct/enrollment.js 的 agree、poll 验签并应答。轮次由测试打开；
+     * macAgreed 表示电脑一侧是否已同意；override 可以让请求直接被拒绝；holdSession 让 poll 的
+     * 路由应答停在 hold 上，直到测试放行。不打印会话号、路由、指纹或请求体。
+     */
+    private static final class StubV1 implements Closeable {
+        private final ServerSocket server;
+        private final Thread thread;
+        private final Presence.Clock clock;
+        private final DeviceKeyPublic mac;
+        private final DeviceKeyCheck.InMemoryBackend backend;
+        /** session → {期限, 手机是否已同意, 路由}。 */
+        private final Map<String, Object[]> rounds = new ConcurrentHashMap<String, Object[]>();
+        final AtomicInteger requests = new AtomicInteger();
+        final AtomicInteger agrees = new AtomicInteger();
+        final AtomicInteger polls = new AtomicInteger();
+        volatile boolean macAgreed = true;
+        volatile Function<byte[], Reply> override;
+        volatile String holdSession;
+        volatile CountDownLatch hold;
+        volatile boolean holding;
+        private volatile boolean closed;
+
+        StubV1(Presence.Clock clock, DeviceKeyPublic mac, DeviceKeyCheck.InMemoryBackend backend)
+                throws IOException {
+            this.clock = clock;
+            this.mac = mac;
+            this.backend = backend;
+            server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            thread = new Thread(this::serve, "vcypc-enroll-stub");
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        String url() {
+            return "http://127.0.0.1:" + server.getLocalPort() + "/v1";
+        }
+
+        void openRound(String session, long expiresAt, String route) {
+            rounds.put(session, new Object[] {expiresAt, Boolean.FALSE, route});
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            try {
+                server.close();
+            } catch (IOException ignored) {
+                // 测试结束。
+            }
+        }
+
+        private void serve() {
+            while (!closed) {
+                final Socket socket;
+                try {
+                    socket = server.accept();
+                } catch (IOException closed) {
+                    return;
+                }
+                Thread worker = new Thread(() -> handle(socket), "vcypc-enroll-stub-conn");
+                worker.setDaemon(true);
+                worker.start();
+            }
+        }
+
+        private void handle(Socket socket) {
+            try (Socket client = socket) {
+                client.setSoTimeout(10000);
+                byte[] body = readRequest(client.getInputStream());
+                requests.incrementAndGet();
+                Reply reply = override == null ? null : override.apply(body);
+                if (reply == null) reply = dispatch(body);
+                OutputStream output = client.getOutputStream();
+                byte[] content = reply.json.getBytes(StandardCharsets.UTF_8);
+                StringBuilder head = new StringBuilder("HTTP/1.1 ").append(reply.status)
+                    .append(reply.status == 200 ? " OK" : " Error").append("\r\nContent-Type: application/json\r\n")
+                    .append("Content-Length: ").append(content.length).append("\r\nConnection: close\r\n\r\n");
+                output.write(head.toString().getBytes(StandardCharsets.ISO_8859_1));
+                output.write(content);
+                output.flush();
+            } catch (Exception ignored) {
+                // 对端提前关闭或测试结束。
+            }
+        }
+
+        private static byte[] readRequest(InputStream input) throws IOException {
+            ByteArrayOutputStream head = new ByteArrayOutputStream();
+            int matched = 0;
+            while (matched < 4) {
+                int value = input.read();
+                if (value < 0) throw new IOException();
+                head.write(value);
+                char expected = matched % 2 == 0 ? '\r' : '\n';
+                matched = value == expected ? matched + 1 : (value == '\r' ? 1 : 0);
+                if (head.size() > 16384) throw new IOException();
+            }
+            String[] lines = new String(head.toByteArray(), StandardCharsets.ISO_8859_1).split("\r\n");
+            int size = 0;
+            for (int index = 1; index < lines.length; index++) {
+                int colon = lines[index].indexOf(':');
+                if (colon > 0 && lines[index].substring(0, colon).trim().toLowerCase(Locale.US)
+                    .equals("content-length")) {
+                    size = Integer.parseInt(lines[index].substring(colon + 1).trim());
+                }
+            }
+            if (size < 0 || size > 262144) throw new IOException();
+            byte[] body = new byte[size];
+            new DataInputStream(input).readFully(body);
+            return body;
+        }
+
+        @SuppressWarnings("unchecked")
+        private Reply dispatch(byte[] body) throws Exception {
+            Map<String, Object> root = (Map<String, Object>) RendezvousWire.parseAny(body);
+            RendezvousWire.fields(root, "op", "packet");
+            String op = RendezvousWire.string(root, "op");
+            if (!"enroll-agree".equals(op) && !"enroll-poll".equals(op)) return rejected();
+            Map<String, Object> packet = RendezvousWire.fields(RendezvousWire.value(root, "packet"),
+                "protocol", "session", "role", "expiresAt", "signature", "message");
+            String session = RendezvousWire.string(packet, "session");
+            long expiresAt = RendezvousWire.integer(packet, "expiresAt");
+            byte[] signature = RendezvousWire.unbase64(RendezvousWire.string(packet, "signature"));
+            byte[] message = RendezvousWire.unbase64(RendezvousWire.string(packet, "message"));
+            if (!"vcdirect/1".equals(RendezvousWire.string(packet, "protocol"))
+                || !"phone".equals(RendezvousWire.string(packet, "role"))) {
+                return rejected();
+            }
+            if (expiresAt <= clock.nowMs()) return rejected();
+            Object[] round = rounds.get(session);
+            if (round == null || (Long) round[0] != expiresAt) return rejected();
+            boolean agree = "enroll-agree".equals(op);
+            String expected = "vcdirect-enroll/1/" + (agree ? "agree" : "poll");
+            if (!Arrays.equals(message, expected.getBytes(StandardCharsets.US_ASCII))) return rejected();
+            if (!verify(session, expiresAt, message, signature)) return rejected();
+            synchronized (round) {
+                boolean agreed = (Boolean) round[1];
+                if (agree) {
+                    agrees.incrementAndGet();
+                    if (agreed) return rejected();
+                    round[1] = Boolean.TRUE;
+                    return Reply.ok("{\"agreed\":true,\"complete\":" + macAgreed + "}");
+                }
+                polls.incrementAndGet();
+                if (!agreed) return rejected();
+            }
+            if (!macAgreed) return Reply.ok("{\"pending\":true}");
+            if (session.equals(holdSession)) {
+                CountDownLatch latch = hold;
+                if (latch != null) {
+                    holding = true;
+                    latch.await(WAIT_MS, TimeUnit.MILLISECONDS);
+                    holding = false;
+                }
+            }
+            return Reply.ok("{\"route\":\"" + round[2] + "\"}");
+        }
+
+        /** 独立于被测代码的 vcdirect-sig/1 编码，按 direct/signed-session.js 的字段顺序重写一遍。 */
+        private boolean verify(String session, long expiresAt, byte[] message, byte[] signature)
+                throws Exception {
+            DeviceKeyPublic phone = DeviceKeyPublic.parse(backend.publicKey(tag()).x963());
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(bytes);
+            field(out, "vcdirect-sig/1".getBytes(StandardCharsets.US_ASCII));
+            field(out, "vcdirect/1".getBytes(StandardCharsets.US_ASCII));
+            field(out, "phone".getBytes(StandardCharsets.US_ASCII));
+            field(out, mac.fingerprint());
+            field(out, phone.fingerprint());
+            field(out, session.getBytes(StandardCharsets.US_ASCII));
+            out.writeLong(expiresAt);
+            field(out, message);
+            return phone.verify(signature, bytes.toByteArray());
+        }
+
+        private static void field(DataOutputStream out, byte[] value) throws IOException {
+            out.writeInt(value.length);
+            out.write(value);
+        }
+
+        private static Reply rejected() {
+            return Reply.status(400, "{\"error\":\"rejected\"}");
+        }
     }
 
     // MARK: - 合成电脑（Mac 角色，仅用于回环测试）
@@ -1332,6 +2734,8 @@ public final class PairingControllerCheck {
      *   accept-then-close    立即发 accept，完成最终确认后立即关闭（双方确认后的正常断开）。
      *   hold-then-close      等到手机的 accept，收到 release() 后发 accept 并在最终确认后关闭。
      *   mute          只完成通道认证，之后不发任何消息，直到连接关闭。
+     *   enroll        同 accept，最终确认后发一帧 VCER1 交接帧并核对 VCACK1。
+     *   enroll-withhold   同 enroll，但最终确认后暂扣交接帧，一直读到手机关闭通道为止。
      */
     private static final class Mac implements Closeable {
         final ServerSocket server;
@@ -1341,9 +2745,16 @@ public final class PairingControllerCheck {
         final BlockingQueue<String> codes = new LinkedBlockingQueue<String>();
         final BlockingQueue<String> events = new LinkedBlockingQueue<String>();
         final CountDownLatch release = new CountDownLatch(1);
+        volatile String ticketSession;
+        volatile long ticketDeadline;
+        volatile boolean acked;
+        /** enroll-withhold：观察到手机关闭通道的时刻（纳秒），以及是否观察到。 */
+        volatile boolean sawClose;
+        volatile long closeAt;
         volatile boolean connected;
         volatile Throwable failure;
         private final String mode;
+        private int connections = 1;
         private final byte[] transportKey = new byte[32];
         private final SecureRandom rng = new SecureRandom();
         private final Thread thread;
@@ -1373,6 +2784,17 @@ public final class PairingControllerCheck {
 
         void release() {
             release.countDown();
+        }
+
+        /** 依次接受这么多次连接；每次都重新走一遍握手。 */
+        void serve(int count) {
+            connections = count;
+        }
+
+        /** 最终确认之后要发出的登记交接帧：VCER1|会话|期限。 */
+        void handoff(String session, long deadline) {
+            ticketSession = session;
+            ticketDeadline = deadline;
         }
 
         String takeCode() throws InterruptedException {
@@ -1412,30 +2834,34 @@ public final class PairingControllerCheck {
 
         private void serve() {
             try {
-                Socket accepted = server.accept();
-                socket = accepted;
-                connected = true;
-                accepted.setTcpNoDelay(true);
-                accepted.setSoTimeout((int) WAIT_MS);
-                MacFraming framing = new MacFraming(accepted, rng);
-                byte[] bootstrap = Direct.Framing.hkdf(transportKey, new byte[32],
-                    "VideoCallYourPC/pair/2/bootstrap");
-                framing.useKey(bootstrap);
-                byte[] challenge = new byte[32];
-                rng.nextBytes(challenge);
-                framing.send(challenge);
-                byte[] transcript = framing.read(64, 64);
-                if (!MessageDigest.isEqual(Arrays.copyOfRange(transcript, 0, 32), challenge)) {
-                    throw new IllegalStateException("challenge mismatch");
+                for (int round = 0; round < connections; round++) {
+                    macAccept = null;
+                    phoneAccept = null;
+                    Socket accepted = server.accept();
+                    socket = accepted;
+                    connected = true;
+                    accepted.setTcpNoDelay(true);
+                    accepted.setSoTimeout((int) WAIT_MS);
+                    MacFraming framing = new MacFraming(accepted, rng);
+                    byte[] bootstrap = Direct.Framing.hkdf(transportKey, new byte[32],
+                        "VideoCallYourPC/pair/2/bootstrap");
+                    framing.useKey(bootstrap);
+                    byte[] challenge = new byte[32];
+                    rng.nextBytes(challenge);
+                    framing.send(challenge);
+                    byte[] transcript = framing.read(64, 64);
+                    if (!MessageDigest.isEqual(Arrays.copyOfRange(transcript, 0, 32), challenge)) {
+                        throw new IllegalStateException("challenge mismatch");
+                    }
+                    framing.send(Arrays.copyOfRange(transcript, 32, 64));
+                    framing.useKey(Direct.Framing.hkdf(bootstrap, transcript, "VideoCallYourPC/pair/2/session"));
+                    if (mode.equals("mute")) {
+                        events.offer("muted");
+                        framing.read(1, 1024);
+                        throw new IOException("closed");
+                    }
+                    handshake(accepted, framing);
                 }
-                framing.send(Arrays.copyOfRange(transcript, 32, 64));
-                framing.useKey(Direct.Framing.hkdf(bootstrap, transcript, "VideoCallYourPC/pair/2/session"));
-                if (mode.equals("mute")) {
-                    events.offer("muted");
-                    framing.read(1, 1024);
-                    throw new IOException("closed");
-                }
-                handshake(accepted, framing);
             } catch (IOException closed) {
                 events.offer("closed");
             } catch (Throwable error) {
@@ -1478,7 +2904,7 @@ public final class PairingControllerCheck {
             codes.offer(PairingWire.checkCode(PairingWire.PROTOCOL, pairing, x963, phoneKey, commitment,
                 phoneCommitment, nonce, phoneNonce, head));
 
-            if (mode.equals("accept")) {
+            if (mode.equals("accept") || mode.equals("enroll") || mode.equals("enroll-withhold")) {
                 framing.send(signed(pairing, PairingWire.Step.ACCEPT, commitment, null, head));
             } else if (mode.equals("reject-now")) {
                 framing.send(signed(pairing, PairingWire.Step.REJECT, commitment, null, head));
@@ -1557,9 +2983,42 @@ public final class PairingControllerCheck {
         private void drain(MacFraming framing) throws Exception {
             if (macAccept != null) {
                 if (phoneAccept == null) note(receive(framing));
-                if (phoneAccept != null) finish(framing);
+                if (phoneAccept != null) {
+                    finish(framing);
+                    if (mode.equals("enroll")) {
+                        handoff(framing);
+                        return;
+                    }
+                    if (mode.equals("enroll-withhold")) {
+                        events.offer("final-sent");
+                        // 暂扣交接帧：不发任何帧，只等手机关闭通道。
+                        try {
+                            framing.read(1, 1024);
+                            events.offer("unexpected-frame");
+                        } catch (java.net.SocketTimeoutException stillOpen) {
+                            events.offer("withhold-timeout");
+                        } catch (java.io.EOFException | java.net.SocketException closed) {
+                            sawClose = true;
+                            closeAt = System.nanoTime();
+                            events.offer("channel-closed");
+                        }
+                        return;
+                    }
+                }
             }
             while (true) note(receive(framing));
+        }
+
+        /** 发交接帧并核对回执；手机提前关闭时这里按连接中断收场，不算电脑侧失败。 */
+        private void handoff(MacFraming framing) throws Exception {
+            if (ticketSession == null) throw new IllegalStateException("no handoff frame configured");
+            byte[] ticket = ("VCER1|" + ticketSession + "|" + ticketDeadline)
+                .getBytes(StandardCharsets.US_ASCII);
+            framing.send(ticket);
+            events.offer("ticket-sent");
+            MacConfirmation.checkAck(ticket, framing.read(1, 1024));
+            acked = true;
+            events.offer("acked");
         }
 
         private void note(PairingWire.Message message) {

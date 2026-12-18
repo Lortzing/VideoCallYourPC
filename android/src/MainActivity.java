@@ -73,8 +73,20 @@ public class MainActivity extends Activity {
         });
 
         final int token = ++pairingGeneration;
+        // 信令地址只从安装包内读取（空文件为未配置）；只在发起配对后的后台线程上读取，不占用界面线程。
         pairing = new PairingController(getNoBackupFilesDir(), state ->
-            runOnUiThread(() -> onPairingChanged(token, state)));
+            runOnUiThread(() -> onPairingChanged(token, state)), () -> {
+                try (InputStream input = getAssets().open("SignalEndpoint.txt")) {
+                    java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+                    byte[] chunk = new byte[256];
+                    int count;
+                    while (bytes.size() <= PairingController.MAX_ENDPOINT_BYTES
+                            && (count = input.read(chunk)) > 0) {
+                        bytes.write(chunk, 0, count);
+                    }
+                    return bytes.toByteArray();
+                }
+            });
         pairing.refresh();
 
         stop("");

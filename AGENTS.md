@@ -64,3 +64,5 @@
 - 路由存储回归运行 bash test/paired-routes.sh。test/rendezvous-client.sh 在临时目录保存合成登记路由，重新打开记录后再拨号。测试用的 HTTPS 名称仅作存储键，禁止请求该地址，HTTP 传输仅限隔离回环。不能将重新打开文件等同于整机或 App 重启，也不能把本地读到路由当作对端在线证明。
 - VCP2 入库前必须双向验签 VCFC1，交接 VCER1 后 Mac 必须核对 VCACK1。运行 bash test/pair-session.sh 检查迟到拒绝在两秒内结束且重开无记录。运行 bash test/rendezvous-client.sh 经两端 RouteEnrollment 完成登记并重读拨号。合成 HTTPS 名称只作存储键，测试传输必须限定在回环。
 - 三端配置见 NATIVE_DELIVERY.md。VC_SIGNAL_ENDPOINT 仅允许公开 HTTPS /v1 地址。运行 python3 test/signal-config.py 离线校验，build-native.sh 核对三端产物。合成地址验证后清空变量重建，确认无残留。
+- 配对控制器接入登记后，运行 bash test/pair-controller.sh 与 bash test/rendezvous-client.sh。保留 IPv4 和 IPv6 上的 --controllers 与直接协议两组联调。测试仅使用内存密钥和隔离回环，禁止在日志或测试管道中传递路由。已保存设备在等待挑战或登记时取消，必须保留配对。
+- 变异测试必须在 .local 下的独立源码副本中运行。不能临时改动共享源码再恢复，否则联合编译可能读取变异版本。

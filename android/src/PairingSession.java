@@ -34,6 +34,11 @@ import java.util.Arrays;
  * 交接失败（对端没发、帧不合法、期限不符、确认发不出去、超时、本线程被打断）时配对已经入库：
  * 返回已登记的 peer，ticket 为 null、routeAvailable() 为 false，调用方保留手动配对，
  * 不会把"已入库"报成"未入库"。普通 run 的签名不变，不读交接帧也不发交接确认。
+ *
+ * 写盘通知（Saved，可选）：register 写盘成功之后立即在本线程上回调一次，早于等待交接帧。
+ * 宿主据此把提交点定在持久化成功这一刻：此后取消或关闭只需停止登记，不必等本方法返回。
+ * 等待交接帧最长 12 秒，宿主不应让已保存的设备在这段时间里被撤回。回调不得抛异常；
+ * 回调抛出的异常按本方法失败处理，宿主须自行保证回调只做不抛异常的记账。
  */
 final class PairingSession {
     private static final long WATCH_JOIN_MS = 2000L;
@@ -124,13 +129,18 @@ final class PairingSession {
         String decide(String localCode) throws InterruptedException;
     }
 
+    /** 配对记录已写盘的通知：在本线程上、register 成功之后、等待交接帧之前恰好调用一次。 */
+    interface Saved {
+        void saved(TrustedPeers.Peer peer);
+    }
+
     static TrustedPeers.Peer run(PairingTransport channel, String invitation, int port,
                                  DeviceKey key, TrustedPeers peers, String name,
                                  DeviceKeyPublic repairing, Confirmation confirmation)
             throws DeviceKeyException, IOException, PairingHandshake.PairingException,
                    TrustedPeersException, InterruptedException {
         return conduct(channel, invitation, port, key, peers, name, repairing, confirmation,
-            System::currentTimeMillis, false).peer;
+            System::currentTimeMillis, false, null).peer;
     }
 
     /**
@@ -145,7 +155,21 @@ final class PairingSession {
             throws DeviceKeyException, IOException, PairingHandshake.PairingException,
                    TrustedPeersException, InterruptedException {
         if (clock == null) throw new IllegalArgumentException("clock");
-        return conduct(channel, invitation, port, key, peers, name, repairing, confirmation, clock, true);
+        return conduct(channel, invitation, port, key, peers, name, repairing, confirmation, clock, true, null);
+    }
+
+    /**
+     * 与上一个重载相同，另带写盘通知：register 成功之后立即回调 onSaved.saved(peer)，
+     * 不必等交接帧。onSaved 为 null 时不回调。
+     */
+    static Handoff runWithEnrollment(PairingTransport channel, String invitation, int port,
+                                     DeviceKey key, TrustedPeers peers, String name,
+                                     DeviceKeyPublic repairing, Confirmation confirmation,
+                                     PairingHandshake.Clock clock, Saved onSaved)
+            throws DeviceKeyException, IOException, PairingHandshake.PairingException,
+                   TrustedPeersException, InterruptedException {
+        if (clock == null) throw new IllegalArgumentException("clock");
+        return conduct(channel, invitation, port, key, peers, name, repairing, confirmation, clock, true, onSaved);
     }
 
     /** 解析交接帧；不是精确的 VCER1|会话|期限 时返回 null。只认 ASCII，期限是正整数且无前导零。 */
@@ -244,7 +268,7 @@ final class PairingSession {
     private static Handoff conduct(PairingTransport channel, String invitation, int port,
                                    DeviceKey key, TrustedPeers peers, String name,
                                    DeviceKeyPublic repairing, Confirmation confirmation,
-                                   PairingHandshake.Clock clock, boolean enroll)
+                                   PairingHandshake.Clock clock, boolean enroll, Saved onSaved)
             throws DeviceKeyException, IOException, PairingHandshake.PairingException,
                    TrustedPeersException, InterruptedException {
         Watcher watcher = null;
@@ -317,7 +341,8 @@ final class PairingSession {
 
             TrustedPeers.Peer peer = PairingRegistration.register(peers, state, name, repairing == null
                 ? PairingRegistration.Mode.NEW_DEVICE : PairingRegistration.Mode.EXPLICIT_REPAIR);
-            // 已入库：之后的交接失败只影响路由，不影响配对。
+            // 已入库：先通知宿主（提交点），之后的交接失败只影响路由，不影响配对。
+            if (onSaved != null) onSaved.saved(peer);
             return new Handoff(peer, enroll ? watcher.awaitTicket(clock) : null);
         } finally {
             if (watcher != null) watcher.release();

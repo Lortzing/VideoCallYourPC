@@ -11,6 +11,17 @@ import Combine
 //   只在缺失时首次写入，之后缺钥、指纹变更、读取异常、标记损坏或写入失败都阻断，不换钥、不覆盖。
 // - 状态只给固定的中文提示，不含地址、密钥、邀请、核对码或设备标识。
 // - 每轮操作是一个 Operation；只有 current 指向的操作才能改变状态，旧回调和旧任务的收尾不能复活已结束的轮次。
+//
+// 第二批：带登记的配对
+// - 信令地址只来自安装包（Bundle.main 的 Info.plist 字段 VCSignalEndpoint）。没有配置时仍是普通配对，接口和行为不变；
+//   配置有效时才用 PairingSession.exchangeWithEnrollment 和一个 RouteEnrollment 实例（Mac 的 provider 与两端的 complete
+//   用同一个实例），登记使用本轮已核对的同一把设备密钥、同一个可信记录和同一个私有目录。
+//   邀请、网络响应和登记结果都不参与决定地址。配置损坏（类型不符、含空白或控制字符、超长、协议名不是小写
+//   https://、不是规范的 HTTPS /v1）时在建钥和建连之前直接拒绝，不发起任何登记请求。
+// - 对端写入可信记录之后，通道交接或登记失败只说明路由不可用：保留本机配对，提示里不出现"未登记设备"。
+//   取消、超时、关闭和重入都按"本轮是否已有新记录入库"给出真实提示，旧轮次的收尾不会覆盖新轮次。
+// - 路由可用只表示本地路由记录已保存并回读，不表示在线，也不授予接听或传屏。
+// - 移除设备时一并清除它的本地路由；清除失败只提示重试，不会恢复信任。
 
 @MainActor
 public final class PairingController: ObservableObject {
@@ -48,9 +59,48 @@ public final class PairingController: ObservableObject {
         /// 一轮操作的总期限，秒。
         var limit: TimeInterval
         var sleep: Sleeper
+        /// 安装包里的信令端点配置。只读安装包，不接受邀请或网络给出的地址。
+        var signalEndpoint: @Sendable () -> PackagedEndpoint = { PairingController.packagedEndpoint() }
+        /// 可信记录和路由记录所在的私有目录。
+        var directory: @Sendable () throws -> URL = { throw TrustedPeerError.storageFailure(0) }
+        /// 登记用的当前时间，毫秒。
+        var nowMs: @Sendable () -> Int64 = { Int64(PairingHandshake.systemTime()) }
+        /// 单次登记请求的时限，秒。
+        var requestTimeout: TimeInterval = 5
+        /// 登记查询节奏。
+        var schedule: RouteEnrollment.Schedule = RouteEnrollment.Schedule(attempts: 6, initialDelayMs: 400,
+                                                                           maximumDelayMs: 1_600)
+        /// 仅测试用的登记传输替身；不给则用系统的 HTTPS 传输。
+        var enrollmentTransport: (any RendezvousTransport)?
+        /// 本地路由记录的后端，与可信记录同目录、不同文件。
+        var routeStorage: @Sendable () throws -> any TrustedPeerStorage = {
+            try PrivateFileTrustedPeerStorage(directory: try liveDirectory(),
+                                              fileName: PairedRouteStore.defaultFileName)
+        }
+    }
+
+    /// 安装包里读到的信令端点配置。
+    enum PackagedEndpoint: Sendable, Equatable {
+        /// 没有这个字段。
+        case absent
+        /// 字段是字符串。
+        case text(String)
+        /// 字段存在但不是字符串。
+        case invalid
+    }
+
+    /// 本轮采用的信令端点。
+    enum SignalConfig: Sendable, Equatable {
+        /// 没有配置：普通配对。
+        case none
+        /// 规范化的 HTTPS /v1 端点：带登记的配对。
+        case endpoint(URL)
+        /// 配置存在但不合法：拒绝配对，不碰密钥，不建立连接。
+        case invalid
     }
 
     nonisolated static let keyLabel = "com.lortzing.videocall.device-key"
+    nonisolated static let signalEndpointKey = "VCSignalEndpoint"
     nonisolated static let directoryName = "VideoCallYourPC"
     nonisolated static let markerFileName = "identity-marker.bin"
     nonisolated static let defaultSleep: Dependencies.Sleeper = { seconds in
@@ -72,7 +122,8 @@ public final class PairingController: ObservableObject {
             channel: { PairingTransport($0, role: $1) },
             port: PairingTransport.port,
             limit: PairingHandshake.defaultTTLMilliseconds / 1000,
-            sleep: defaultSleep)
+            sleep: defaultSleep,
+            directory: { try liveDirectory() })
     }
 
     private nonisolated static func liveDirectory() throws -> URL {
@@ -82,6 +133,8 @@ public final class PairingController: ObservableObject {
     }
 
     private nonisolated static let unsavedNotice = "有撤销尚未保存，重启后可能恢复，请重试"
+    /// 配置损坏时的固定提示，与 Android 端一致。
+    nonisolated static let invalidConfigNotice = "安装包内的信令地址配置无效，无法配对"
 
     private let dependencies: Dependencies
     private var store: TrustedPeerStore?
@@ -160,7 +213,7 @@ public final class PairingController: ObservableObject {
         op.decision.resolve(digits)
     }
 
-    /// 取消、离开页面或退到后台。不会登记任何设备。
+    /// 取消、离开页面或退到后台。已保存的配对保留，停止本轮登记。
     public func cancel() {
         guard let op = current else { return }
         op.cancelled = true
@@ -173,11 +226,13 @@ public final class PairingController: ObservableObject {
         }
         op.decision.fail(CancellationError())
         op.task?.cancel()
-        finish(op, "已取消配对，未登记设备")
+        finish(op, Self.interruptedMessage(roundRecord(op), cancelled: true))
     }
 
     /// Mac 撤销，手机忘记或本地撤销。之后列表不再显示该设备；身份标记不动。
+    /// 同时清除这台设备的本地路由。清除失败只提示重试：撤销照常生效，不会因此恢复信任。
     public func remove(id: String) {
+        let readable: Bool
         do {
             let store = try trustedStore()
             // 先看是否在可信列表里；已撤销的记录再撤销一次是空操作，用来顺带补写未保存的撤销。
@@ -186,15 +241,26 @@ public final class PairingController: ObservableObject {
             peers = try Self.list(store)
             revocationNotice = false
             status = known ? "已撤销该设备" : "设备不存在或已撤销"
+            readable = true
         } catch TrustedPeerError.revocationNotSaved {
             peers = (try? trustedStore()).flatMap { try? Self.list($0) } ?? []
             revocationNotice = true
             status = "撤销未能保存，重启后可能恢复，请重试"
+            readable = true
         } catch TrustedPeerError.notFound {
             peers = (try? trustedStore()).flatMap { try? Self.list($0) } ?? []
             status = "设备不存在或已撤销"
+            readable = true
         } catch {
             status = "设备记录无法读写，撤销未完成"
+            readable = false
+        }
+        // 记录读不出来时无法确认撤销是否生效，不动路由。编号不合规的设备不可能有路由记录。
+        guard readable, TrustedPeerRules.isValidPeerID(id) else { return }
+        do {
+            _ = try Self.clearRoute(dependencies, peerID: id, peers: { try trustedStore() })
+        } catch {
+            status += "，路由清理失败，请重试"
         }
     }
 
@@ -202,11 +268,17 @@ public final class PairingController: ObservableObject {
 
     @MainActor
     private final class Operation {
-        enum Phase { case preparing, listening, connecting, handshaking, confirming, awaitingPeer }
+        enum Phase {
+            case preparing, listening, connecting, handshaking, confirming, awaitingPeer
+            /// 对端已写入可信记录，正在登记路由。
+            case enrolling
+        }
 
         let invite: PairingInvite
         let name: String
         let role: PairingTransport.Role
+        /// 本轮采用的信令端点；开始时已核对，不会是损坏的配置。
+        let signal: SignalConfig
         let decision = Decision()
         let startedAt = Date()
         var phase: Phase = .preparing
@@ -214,11 +286,14 @@ public final class PairingController: ObservableObject {
         var task: Task<Void, Never>?
         var deadline: Task<Void, Never>?
         var channel: PairingTransport?
+        /// 本轮核对过的身份；核对完成之前取消或到期，本轮不可能有设备入库。
+        var identity: Identity?
 
-        init(invite: PairingInvite, name: String, role: PairingTransport.Role) {
+        init(invite: PairingInvite, name: String, role: PairingTransport.Role, signal: SignalConfig) {
             self.invite = invite
             self.name = name
             self.role = role
+            self.signal = signal
         }
     }
 
@@ -267,7 +342,13 @@ public final class PairingController: ObservableObject {
     }
 
     private func start(_ invite: PairingInvite, name: String, role: PairingTransport.Role) {
-        let op = Operation(invite: invite, name: name, role: role)
+        // 配置先于身份和连接核对：损坏时不创建轮次，不碰密钥，不建立连接。
+        let signal = Self.configuredEndpoint(dependencies.signalEndpoint())
+        guard signal != .invalid else {
+            status = Self.invalidConfigNotice
+            return
+        }
+        let op = Operation(invite: invite, name: name, role: role, signal: signal)
         let dependencies = self.dependencies
         current = op
         busy = true
@@ -288,9 +369,12 @@ public final class PairingController: ObservableObject {
         do {
             try Task.checkCancellation()
             let dependencies = self.dependencies
+            let signal = op.signal
             // 钥匙串、标记和记录文件的读写都不放在主线程。
-            let identity = try await Task.detached { try Self.resolveIdentity(dependencies) }.value
+            let prepared = try await Task.detached { try Self.prepare(dependencies, signal: signal) }.value
             try Task.checkCancellation()
+            let identity = prepared.identity
+            op.identity = identity
 
             let channel = dependencies.channel(op.invite, op.role)
             op.channel = channel
@@ -312,13 +396,34 @@ public final class PairingController: ObservableObject {
 
             let deviceKey = identity.deviceKey
             // 只传本轮开始时核对的公钥：签名若来自另一把钥，握手会拒绝，不会静默换钥。
-            _ = try await PairingSession.exchange(channel, key: identity.key,
-                                                   signer: { try deviceKey.sign($0) },
-                                                   store: identity.store, name: op.name) { [weak self] digits in
+            let signer: PairingHandshake.Signer = { try deviceKey.sign($0) }
+            let confirm: (String) async throws -> String? = { [weak self] digits in
                 guard let self else { return nil }
                 return try await self.ask(digits, op)
             }
-            finish(op, "配对完成，已加入设备列表")
+            guard case .endpoint(let endpoint) = signal, let directory = prepared.directory else {
+                // 没有配置：普通配对，不发起任何登记请求。
+                _ = try await PairingSession.exchange(channel, key: identity.key, signer: signer,
+                                                       store: identity.store, name: op.name, confirm: confirm)
+                finish(op, "配对完成，已加入设备列表")
+                return
+            }
+            // 登记只用本轮核对的密钥、可信记录和同一个私有目录；地址只来自安装包。
+            let enrollment = try RouteEnrollment(role: op.role == .mac ? .mac : .phone, endpoint: endpoint,
+                                                 directory: directory, key: deviceKey, localKey: identity.key,
+                                                 peers: identity.store, nowMs: dependencies.nowMs,
+                                                 requestTimeout: dependencies.requestTimeout,
+                                                 schedule: dependencies.schedule,
+                                                 transport: dependencies.enrollmentTransport)
+            let result = try await PairingSession.exchangeWithEnrollment(
+                channel, key: identity.key, signer: signer, store: identity.store, name: op.name,
+                nowMs: dependencies.nowMs, provider: op.role == .mac ? enrollment.provider : nil,
+                confirm: confirm)
+            // 返回即表示对端已写入可信记录：之后的失败只影响路由，不再撤销配对。
+            op.phase = .enrolling
+            if current === op, !op.cancelled { status = "配对已保存，正在登记路由…" }
+            let outcome = await enrollment.complete(result)
+            finish(op, Self.enrollmentMessage(result.handoff, outcome))
         } catch {
             finish(op, Self.message(for: error, cancelled: op.cancelled))
         }
@@ -353,7 +458,37 @@ public final class PairingController: ObservableObject {
         guard current === op, !Task.isCancelled else { return }
         op.decision.fail(CancellationError())
         op.task?.cancel()
-        finish(op, op.cancelled ? "已取消配对，未登记设备" : "配对超时，未登记设备")
+        finish(op, Self.interruptedMessage(roundRecord(op), cancelled: op.cancelled))
+    }
+
+    /// 本轮是否已有新设备写入可信记录。登记之前不会发生，所以只在确认之后才读记录。
+    private enum RoundRecord {
+        /// 没有新记录。
+        case none
+        /// 有新记录，仍在可信列表里。
+        case saved
+        /// 有新记录，但本轮已被用户撤销。
+        case revoked
+        /// 记录读不出来，无法核对。
+        case unknown
+    }
+
+    private func roundRecord(_ op: Operation) -> RoundRecord {
+        guard op.phase == .awaitingPeer || op.phase == .enrolling, let identity = op.identity else { return .none }
+        guard let all = try? identity.store.all() else { return .unknown }
+        let fresh = all.filter { !identity.known.contains(Self.recordKey($0)) }
+        if fresh.contains(where: { !$0.isRevoked }) { return .saved }
+        return fresh.isEmpty ? .none : .revoked
+    }
+
+    /// 取消或到期时的提示：如实说明本轮是否已有设备入库。
+    nonisolated private static func interruptedMessage(_ record: RoundRecord, cancelled: Bool) -> String {
+        switch record {
+        case .none: return cancelled ? "已取消配对，未登记设备" : "配对超时，未登记设备"
+        case .saved: return cancelled ? "已取消登记，设备已保存，路由不可用" : "登记超时，设备已保存，路由不可用"
+        case .revoked: return cancelled ? "已取消配对，设备已撤销" : "配对超时，设备已撤销"
+        case .unknown: return cancelled ? "已取消配对，设备记录无法核对" : "配对超时，设备记录无法核对"
+        }
     }
 
     /// 结束一轮。只有 current 指向的轮次能改变状态。列表在每轮结束后都从存储重新读取，
@@ -404,6 +539,66 @@ public final class PairingController: ObservableObject {
         let key: DeviceKeyPublic
         let deviceKey: DeviceKey
         let store: TrustedPeerStore
+        /// 本轮开始时已有的记录（含墓碑）：用来判断本轮是否有新设备入库。
+        let known: Set<String>
+    }
+
+    /// 配对前在后台完成的工作：核对本机身份。信令配置已在开始时核对过。
+    struct Prepared: Sendable {
+        let identity: Identity
+        /// 配置有效时才解析；登记与可信记录共用这一个目录。
+        let directory: URL?
+    }
+
+    nonisolated static func prepare(_ dependencies: Dependencies, signal: SignalConfig) throws -> Prepared {
+        let identity = try resolveIdentity(dependencies)
+        guard case .endpoint = signal else { return Prepared(identity: identity, directory: nil) }
+        let directory: URL
+        do { directory = try dependencies.directory() } catch { throw IdentityError.storeUnreadable }
+        return Prepared(identity: identity, directory: directory)
+    }
+
+    nonisolated static func recordKey(_ peer: TrustedPeer) -> String {
+        peer.peerID + "@" + String(peer.pairedAtMs)
+    }
+
+    /// 只读安装包：没有字段或字段为空字符串表示未配置；非字符串、含空白或控制字符、超长、
+    /// 协议名不是小写 https://、不是规范化的 HTTPS /v1 都算配置损坏。判定与 Android 端一致。
+    nonisolated static func packagedEndpoint() -> PackagedEndpoint {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: signalEndpointKey) else { return .absent }
+        guard let text = value as? String else { return .invalid }
+        return .text(text)
+    }
+
+    /// 仅缺省或空配置使用普通配对。损坏时返回 invalid，由调用方在创建身份或连接前拒绝。
+    nonisolated static func configuredEndpoint(_ packaged: PackagedEndpoint) -> SignalConfig {
+        switch packaged {
+        case .absent: return .none
+        case .invalid: return .invalid
+        case .text(let text):
+            guard !text.isEmpty else { return .none }
+            let bytes = text.utf8
+            guard bytes.count <= PairedRouteStore.maxEndpointBytes,
+                  bytes.allSatisfy({ (0x21...0x7e).contains($0) }),
+                  text.hasPrefix("https://"),
+                  let components = URLComponents(string: text), let url = components.url,
+                  let canonical = try? PairedRouteStore.canonicalEndpoint(url),
+                  let endpoint = URL(string: canonical)
+            else { return .invalid }
+            return .endpoint(endpoint)
+        }
+    }
+
+    /// 清除一台设备的本地路由。没有路由文件时不读取钥匙串。
+    /// 清除只删这条记录，不改动可信记录；失败由调用方提示重试。
+    nonisolated static func clearRoute(_ dependencies: Dependencies, peerID: String,
+                                       peers: () throws -> TrustedPeerStore) throws -> Bool {
+        let storage = try dependencies.routeStorage()
+        guard try storage.gate.withLock({ try storage.load() }) != nil else { return false }
+        let key = try dependencies.deviceKey()
+        // clear 不签名、不核对身份：这里构造的签名器只用于打开记录，不会被使用。
+        let signer = PresenceSigner(role: .mac, localKey: try key.load(), key: key, peers: try peers())
+        return try PairedRouteStore(storage: storage, signer: signer).clear(peerID: peerID)
     }
 
     /// 配对前核对本机身份。已有合法密钥时只登记一次标记；密钥缺失时只有从未登记过身份、
@@ -432,7 +627,9 @@ public final class PairingController: ObservableObject {
         }
         let store: TrustedPeerStore
         do { store = try dependencies.trustedStore() } catch { throw IdentityError.storeUnreadable }
-        return Identity(key: key, deviceKey: deviceKey, store: store)
+        let known: Set<String>
+        do { known = Set(try store.all().map { recordKey($0) }) } catch { throw IdentityError.storeUnreadable }
+        return Identity(key: key, deviceKey: deviceKey, store: store, known: known)
     }
 
     private enum MarkerState: Equatable {
@@ -506,6 +703,47 @@ public final class PairingController: ObservableObject {
     }
 
     // MARK: 提示
+
+    /// 入库之后的提示：路由是否可用。交接或登记失败都保留本机配对；不表示在线，也不授予接听。
+    nonisolated private static func enrollmentMessage(_ handoff: PairingSession.Handoff,
+                                                      _ outcome: RouteEnrollment.Outcome) -> String {
+        let reason: String
+        switch outcome {
+        case .route: return "配对完成，路由已保存"
+        case .unavailable(.noTicket):
+            if case .unavailable(let failure) = handoff { reason = handoffReason(failure) }
+            else { reason = "未取得登记挑战" }
+        case .unavailable(.identityChanged): return "设备记录已变更，路由不可用"
+        case .unavailable(let value): reason = enrollmentReason(value)
+        }
+        return "配对已保存，路由不可用（\(reason)）"
+    }
+
+    nonisolated private static func handoffReason(_ failure: PairingSession.HandoffFailure) -> String {
+        switch failure {
+        case .providerFailed: return "登记挑战获取失败"
+        case .providerTimedOut: return "登记挑战获取超时"
+        case .sendFailed: return "配对通道中断"
+        case .receiveFailed: return "配对通道中断"
+        case .timedOut: return "对方未确认收到挑战"
+        case .invalidFrame: return "登记挑战无效"
+        case .cancelled: return "已取消登记"
+        }
+    }
+
+    nonisolated private static func enrollmentReason(_ reason: RouteEnrollment.Reason) -> String {
+        switch reason {
+        case .noTicket: return "未取得登记挑战"
+        case .identityChanged: return "设备记录已变更"
+        case .expired: return "登记挑战已过期"
+        case .cancelled: return "已取消登记"
+        case .superseded: return "已有新一轮登记"
+        case .timedOut: return "对方尚未同意登记"
+        case .rejected: return "登记服务拒绝"
+        case .unreachable: return "登记服务不可达"
+        case .notSaved: return "路由未能保存"
+        }
+    }
 
     /// 固定文案，不含任何输入内容。
     nonisolated private static func message(for error: Error, cancelled: Bool) -> String {
