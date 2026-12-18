@@ -59,3 +59,4 @@
 - 到期回收由 mailbox.sweep → peer.active → tick → session.status 完成。test/rendezvous.js 分别覆盖到期后手机先 lookup 和 Mac 先 register，均不得依赖旧会话主动挂断。
 - 配对控制器回归运行 bash test/pair-controller.sh，Android SDK 仅供编译，运行只用内存替身。test/pair-session.sh 独立验证两端先拒绝时，对方未操作也须两秒内退出，不能残留可信记录。
 - 第二批拨号回归在 test/rtc-android.sh 中运行 TrustedDialCheck，test/rtc-apk.py 检查 RTC 包包含 TrustedDial 且不含测试类。已配对拨号只加载原身份，标记缺失或改变必须中止，不在拨号流程补建。
+- test/rtc-apple.sh 的 --peer 通过 DirectPeer 驱动两端真实 SDK。仅在隔离回环二进制定义 RTC_PEER_LOOP，先筛选本地候选，禁止让未过滤的描述进入测试信令。保留停信令后合成帧逐字节核对、解码、确认和撤销检查。不可将测试编译条件用于 App。

@@ -74,6 +74,12 @@ private final class ScreenInbox: NSObject, RTCDataChannelDelegate {
         channel.delegate = inbox
     }
 
+    /// 宿主追加的释放动作（例如释放持有连接的引擎）。与本层自己的结束回调一起在 close 时执行一次。
+    func addEndHandler(_ handler: @escaping () -> Void) {
+        let previous = onEnd
+        onEnd = { previous?(); handler() }
+    }
+
     private func verify() async throws {
         guard !closed, inbox.active, valid(), !Task.isCancelled else { throw ScreenStreamError.closed }
         let direct = await withCheckedContinuation { continuation in

@@ -86,20 +86,11 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
               lines.contains(where:{$0.hasPrefix("m=application ") && $0.contains("DTLS/SCTP")}),
               !lines.contains(where:{$0.hasPrefix("m=audio ") || $0.hasPrefix("m=video ")})
         else { throw Failure.description }
-        var count = 0
-        var allowed = [String]()
-        for line in lines {
-            if line.hasPrefix("a=candidate:") {
-                let fields = line.split(separator:" ")
-                guard fields.count >= 8, fields[7] == "host" else { throw Failure.address }
-                guard ["127.0.0.1","::1"].contains(fields[4]) else { continue }
-                localCandidates.append(String(line.dropFirst(2)))
-                count += 1
-            }
-            allowed.append(line.hasPrefix("c=IN ") ? "c=IN IP4 0.0.0.0" : line)
-        }
-        guard count > 0 else { throw Failure.address }
-        let filtered = RTCSessionDescription(type:local.type,sdp:allowed.joined(separator:"\r\n"))
+        guard let allowed = RTCDataLoop.filtered(local.sdp) else { throw Failure.address }
+        localCandidates = allowed.components(separatedBy:"\r\n").filter {
+            $0.hasPrefix("a=candidate:")
+        }.map { String($0.dropFirst(2)) }
+        let filtered = RTCSessionDescription(type:local.type,sdp:allowed)
         try gate.description(.local,sdk:filtered)
         let verified: String
         if let service { verified = try await service.exchange(filtered.sdp,offer:offer) }
@@ -122,8 +113,28 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
 }
 
 @main struct RTCDataLoop {
+    static func filtered(_ sdp:String) -> String? {
+        var lines = [String]()
+        var found = false
+        for line in sdp.components(separatedBy:"\r\n") {
+            if line.hasPrefix("a=candidate:") {
+                let fields = line.split(separator:" ")
+                guard fields.count >= 8, fields[7] == "host" else { return nil }
+                guard ["127.0.0.1","::1"].contains(fields[4]) else { continue }
+                found = true
+            }
+            guard !line.hasPrefix("a=remote-candidates:") else { return nil }
+            lines.append(line.hasPrefix("c=IN ") ? "c=IN IP4 0.0.0.0" : line)
+        }
+        return found ? lines.joined(separator:"\r\n") : nil
+    }
+
     @MainActor static func main() async {
         do { try await run() }
+        catch let failure as DirectPeerFailure {
+            print("DirectPeer SDK failed: \(failure)")
+            exit(1)
+        }
         catch {
             print("RTC loop failed: \(error as? Failure ?? .setup)")
             exit(1)
@@ -150,6 +161,32 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         var deadline = UInt64(Date().timeIntervalSince1970 * 1000) + 30000
         let macPublic = DeviceKeyPublic(x963:mac.publicKey.x963Representation)!
         let argument = CommandLine.arguments.dropFirst().first
+        #if RTC_PEER_LOOP
+        if argument == "--peer" {
+            let service = RTCService(mac,phone)
+            _ = try await service.start()
+            let (host, id) = try service.side(mac:true)
+            let (caller, dialed) = try service.side(mac:false)
+            guard id == dialed else { throw Failure.setup }
+            let a = DirectPeer(flow:host, call:id, factory:factory)
+            let b = DirectPeer(flow:caller, call:id, factory:factory)
+            defer { a.cancel(); b.cancel() }
+            let outgoing = Task { @MainActor in
+                do { return try await a.connect() }
+                catch let failure as DirectPeerFailure {
+                    print("Mac SDK failed: \(failure)")
+                    throw failure
+                }
+            }
+            defer { outgoing.cancel() }
+            let receiver = try await b.connect()
+            let sender = try await outgoing.value
+            guard service.stop() else { throw Failure.setup }
+            try await checkFrames(sender,receiver)
+            print("DirectPeer SDK handoff passed with signaling offline")
+            return
+        }
+        #endif
         let service = argument == "--http" ? RTCService(mac,phone) : nil
         if let service { (session,deadline) = try await service.start() }
         let java = service == nil ? argument.map { SDPPartner(classes:$0) } : nil
@@ -218,6 +255,10 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
             guard service.stop() else { throw Failure.setup }
             print("Native Swift HTTP handoff passed, signal server stopped before data transfer")
         }
+        try await checkFrames(sender,receiver)
+    }
+
+    @MainActor static func checkFrames(_ sender:any ScreenConnection, _ receiver:any ScreenConnection) async throws {
         defer { sender.close(); receiver.close() }
         for i in 1...3 {
             let jpeg = try syntheticJPEG(seed:i)
