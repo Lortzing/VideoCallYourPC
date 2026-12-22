@@ -85,6 +85,7 @@ public final class TrustedDialCheck {
             "constants",
             "stored-configuration",
             "stored-success",
+            "stored-resume",
             "stored-refusals",
             "stored-races",
             "stored-reload",
@@ -104,6 +105,7 @@ public final class TrustedDialCheck {
             TrustedDialCheck::constants,
             TrustedDialCheck::storedConfiguration,
             TrustedDialCheck::storedSuccess,
+            TrustedDialCheck::storedResume,
             TrustedDialCheck::storedRefusals,
             TrustedDialCheck::storedRaces,
             TrustedDialCheck::storedReload,
@@ -744,6 +746,17 @@ public final class TrustedDialCheck {
                 check(result instanceof FakeSession, "connected call hands off the session" + describe(result));
                 equal(0, ((FakeSession) result).closes, "connected session stays open");
                 check(fake.answers.get() >= 1, "phone answer reached the stub");
+                FakeSession connected = (FakeSession)result;
+                equal(0L, new TrustedPeers(f.dir).find(f.mac).lastSuccessAtMs(), "claim is not display");
+                connected.dial.firstDisplayedAck();
+                long at = new TrustedPeers(f.dir).find(f.mac).lastSuccessAtMs();
+                equal(f.clock.now, at, "first displayed ACK recorded");
+                f.clock.now++;
+                connected.dial.firstDisplayedAck();
+                equal(at, new TrustedPeers(f.dir).find(f.mac).lastSuccessAtMs(), "recorded once");
+                check(connected.dial.isCurrent() && connected.resume.getAsBoolean(), "own ACK preserves call");
+                rename(f);
+                check(!connected.dial.isCurrent() && !connected.resume.getAsBoolean(), "external write blocks call");
             }
             return result;
         } finally {
@@ -1002,6 +1015,29 @@ public final class TrustedDialCheck {
             expectStored(unknown, null, TrustedDial.Code.INVALID_REQUEST, "uppercase id", unknown.id.toUpperCase(Locale.US));
         } finally {
             unknown.close();
+        }
+    }
+
+    private static void storedResume() throws Exception {
+        for (Consumer<Fixture> change : Arrays.<Consumer<Fixture>>asList(
+                TrustedDialCheck::deleteMarker, TrustedDialCheck::replaceMarker, TrustedDialCheck::corruptMarker,
+                f -> f.keys.replace(), f -> f.keys.clear(), TrustedDialCheck::revoke, TrustedDialCheck::repair,
+                TrustedDialCheck::rename, Fixture::forgetRoute, f -> f.replaceRoute(OTHER_ROUTE),
+                TrustedDialCheck::corruptRoute)) {
+            Fixture f = Fixture.create();
+            try {
+                f.saveRoute(ENDPOINT, ROUTE);
+                FakeCall call = new FakeCall();
+                StoredOutcome outcome = stored(f, f.id, ENDPOINT, new Spy(call));
+                check(outcome.result == call.session && call.resumeCheck.getAsBoolean(),
+                    "unchanged stored route and original identity allow resume after handoff");
+                change.accept(f);
+                check(!call.resumeCheck.getAsBoolean(), "changed stored state must block resume");
+                equal(1, outcome.recorder.callbacks(), "no new handoff during resume checks");
+                call.session.close();
+            } finally {
+                f.close();
+            }
         }
     }
 
@@ -1336,7 +1372,7 @@ public final class TrustedDialCheck {
 
     /** ScreenChannel.answer 的替身：不加载原生代码，只驱动 RendezvousDial 的信令步骤。 */
     private static TrustedDial.Answer scripted(Fixture f, FakeV1 fake, FakeSession session, String mode) {
-        return (dial, key, factory, host, port) -> {
+        return (dial, key, factory, host, port, resumeCheck) -> {
             switch (mode) {
                 case "connect":
                     SignedDescription verifier = dial.verifier();
@@ -1345,6 +1381,8 @@ public final class TrustedDialCheck {
                     verifier.receiveOffer(offer.unverifiedMessage(), offer.unverifiedSignature());
                     dial.answer(verifier.signAnswer(key, ANSWER_SDP));
                     dial.claim();
+                    session.dial = dial;
+                    session.resume = resumeCheck;
                     return session;
                 case "expired":
                     f.clock.now = fake.callExpiresAt + 1;
@@ -1693,6 +1731,8 @@ public final class TrustedDialCheck {
 
     /** 注入的会话：记录是否被关闭；可在交付前最后一刻挡住后台线程。 */
     private static final class FakeSession implements ScreenSession {
+        RendezvousDial dial;
+        java.util.function.BooleanSupplier resume;
         volatile boolean open = true;
         volatile int closes;
         volatile Runnable onOpen;
@@ -1747,6 +1787,7 @@ public final class TrustedDialCheck {
         volatile int cancelCalls;
         volatile int closeCalls;
         volatile boolean answered;
+        volatile java.util.function.BooleanSupplier resumeCheck;
 
         @Override
         public RendezvousClient.Kind dial() throws IOException {
@@ -1760,7 +1801,8 @@ public final class TrustedDialCheck {
         }
 
         @Override
-        public ScreenSession answer() throws IOException, InterruptedException {
+        public ScreenSession answer(java.util.function.BooleanSupplier resumeCheck) throws IOException, InterruptedException {
+            this.resumeCheck = resumeCheck;
             answerCalls++;
             answerEntered.countDown();
             if (blockAnswer && !awaitRelease()) throw new IOException("timeout");

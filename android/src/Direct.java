@@ -13,6 +13,8 @@ final class Direct implements Closeable {
     private final Socket socket = new Socket(Proxy.NO_PROXY);
     private final SecureRandom rng = new SecureRandom();
     private Framing framing;
+    private final Object output = new Object();
+    private volatile boolean ackDue;
 
     void connect(String text, int port) throws Exception {
         String[] parts = text.trim().split("[|]", -1);
@@ -24,6 +26,7 @@ final class Direct implements Closeable {
         InetAddress address = InetAddress.getByAddress(literal);
         if (address.getAddress().length != literal.length || address.isAnyLocalAddress() || address.isMulticastAddress()) throw new IOException();
         socket.connect(new InetSocketAddress(address, port), 12000);
+        socket.setTcpNoDelay(true);
         socket.setSoTimeout(10000);
         framing = new Framing(socket, rng);
         framing.useKey(key);
@@ -44,7 +47,20 @@ final class Direct implements Closeable {
         socket.setSoTimeout(15000);
         return frame;
     }
-    void ack() throws Exception { framing.send(new byte[]{2}); }
+    void ack() throws Exception { receipt((byte)2); }
+    void receipt(byte kind) throws Exception {
+        ackDue = true;
+        synchronized (output) {
+            try { framing.send(new byte[]{kind}); }
+            finally { ackDue = false; output.notifyAll(); }
+        }
+    }
+    void sendTool(byte[] packet, java.util.function.BooleanSupplier valid) throws Exception {
+        synchronized (output) {
+            while (ackDue) output.wait();
+            if (valid.getAsBoolean() && !socket.isClosed()) framing.send(packet);
+        }
+    }
     public void close() { try { socket.close(); } catch (IOException ignored) {} }
 
     /**
@@ -111,9 +127,15 @@ final class Direct implements Closeable {
             } catch (GeneralSecurityException | RuntimeException error) {
                 throw new IOException();
             }
-            output.writeInt(NONCE_BYTES + data.length);
-            output.write(nonce);
-            output.write(data);
+            if (bytes.length <= 16018) {
+                // Avoid a tiny header followed by separate nonce and ACK writes.
+                output.write(ByteBuffer.allocate(4 + NONCE_BYTES + data.length)
+                    .putInt(NONCE_BYTES + data.length).put(nonce).put(data).array());
+            } else {
+                output.writeInt(NONCE_BYTES + data.length);
+                output.write(nonce);
+                output.write(data);
+            }
             output.flush();
         }
 

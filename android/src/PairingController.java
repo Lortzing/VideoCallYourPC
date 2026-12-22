@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit;
 //
 // 边界：
 // - 只处理 VCP2 首次配对：join 交给 PairingSession（PairingTransport + PairingHandshake +
-//   PairingRegistration），普通配对永远不会复活已撤销的记录；显式重配不在本批接口里。
+//   PairingRegistration），普通配对永远不会复活已撤销的记录；显式重配只接受用户选中的原公钥。
 //   VC1 临时通话邀请在入口处就被拒绝，不会进入配对通道。
 // - 两端都明确确认才入库。本机确认之前，cancel、超时、close 都会让本轮握手发出拒绝或断开连接，
 //   不保存。确认之后、登记完成之前取消或到期同样不保存：PairingSession 登记返回后的提交检查
@@ -110,10 +110,15 @@ public final class PairingController implements AutoCloseable {
     public static final class Peer {
         public final String id;
         public final String name;
+        final long pairedAtMs, lastSuccessAtMs;
 
-        Peer(String id, String name) {
+        Peer(String id, String name) { this(id, name, 0); }
+        Peer(String id, String name, long pairedAtMs) { this(id, name, pairedAtMs, 0); }
+        Peer(String id, String name, long pairedAtMs, long lastSuccessAtMs) {
             this.id = id;
             this.name = name;
+            this.pairedAtMs = pairedAtMs;
+            this.lastSuccessAtMs = lastSuccessAtMs;
         }
 
         public String getId() {
@@ -145,16 +150,26 @@ public final class PairingController implements AutoCloseable {
 
     /** 不可变状态快照。字符串为空表示「无」。 */
     public static final class State {
-        /** 已配对且未撤销的电脑，按指纹升序；已撤销的记录不出现在这里。 */
+        /** 已配对且未撤销的电脑，最近成功的排在前面。 */
         public final List<Peer> peers;
+        final List<Peer> revoked;
         /** 正在进行一次配对。 */
         public final boolean busy;
         /** 等待本机确认时显示的六位核对码。 */
         public final String code;
         /** 安全的中文提示。 */
         public final String status;
+        final boolean recordsLoaded;
 
         State(List<Peer> peers, boolean busy, String code, String status) {
+            this(peers, busy, code, status, true);
+        }
+        State(List<Peer> peers, boolean busy, String code, String status, boolean recordsLoaded) {
+            this(peers, busy, code, status, recordsLoaded, Collections.emptyList());
+        }
+        State(List<Peer> peers, boolean busy, String code, String status, boolean recordsLoaded, List<Peer> revoked) {
+            this.revoked = Collections.unmodifiableList(revoked);
+            this.recordsLoaded = recordsLoaded;
             this.peers = Collections.unmodifiableList(peers);
             this.busy = busy;
             this.code = code;
@@ -305,6 +320,10 @@ public final class PairingController implements AutoCloseable {
      * 已有配对进行中时忽略；邀请或备注无效时只更新提示，不建立连接，也不碰身份存储。
      */
     public void join(String invitation, String name) {
+        join(invitation, name, null);
+    }
+
+    void join(String invitation, String name, Peer repair) {
         if (closed) return;
         String text = invitation == null ? "" : invitation.trim();
         String note = name == null ? "" : name.trim();
@@ -349,7 +368,7 @@ public final class PairingController implements AutoCloseable {
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                runSession(session, invite, label);
+                runSession(session, invite, label, repair);
             }
         }, "vc-pairing-join");
         worker.setDaemon(true);
@@ -430,7 +449,7 @@ public final class PairingController implements AutoCloseable {
 
     // MARK: - 配对线程
 
-    private void runSession(Session session, String invitation, String name) {
+    private void runSession(Session session, String invitation, String name, Peer repair) {
         // 配对没有提交时的兜底结局；每一路正常返回都会覆盖它。
         String outcome = STATUS_CANCELLED;
         // 写盘通知里赋值，之后的分支和回调都要读到，用数组传递。
@@ -457,6 +476,7 @@ public final class PairingController implements AutoCloseable {
                     } else {
                         try {
                             TrustedPeers peers = new TrustedPeers(directory);
+                            DeviceKeyPublic repairing = repair == null ? null : matching(peers, repair, true).publicKey();
                             PairingSession.Confirmation confirmation = new PairingSession.Confirmation() {
                                 @Override
                                 public String decide(String localCode) throws InterruptedException {
@@ -464,14 +484,14 @@ public final class PairingController implements AutoCloseable {
                                 }
                             };
                             if (config.endpoint == null) {
-                                saved[0] = PairingSession.run(channel, invitation, port, key, peers, name, null,
+                                saved[0] = PairingSession.run(channel, invitation, port, key, peers, name, repairing,
                                     confirmation);
                                 committed[0] = session.commit();
                                 outcome = STATUS_DONE;
                             } else {
                                 final DeviceKeyPublic own = key.load();
                                 PairingSession.Handoff paired = PairingSession.runWithEnrollment(channel,
-                                    invitation, port, key, peers, name, null, confirmation, clock::nowMs,
+                                    invitation, port, key, peers, name, repairing, confirmation, clock::nowMs,
                                     new PairingSession.Saved() {
                                         @Override
                                         public void saved(TrustedPeers.Peer peer) {
@@ -998,15 +1018,20 @@ public final class PairingController implements AutoCloseable {
     private void publish(String next) {
         if (closed) return;
         List<Peer> current = new ArrayList<Peer>();
-        String failure = reload(current);
+        List<Peer> revoked = new ArrayList<>();
+        String failure = reload(current, revoked);
         Session session;
         synchronized (lock) {
+            // 读盘可能跨过 close，shutdownNow 不保证中止文件操作。
+            if (closed) return;
             session = active;
         }
         peers = Collections.unmodifiableList(current);
         if (next != null) status = next;
         else if (failure != null) status = failure;
-        State snapshot = new State(peers, session != null, session != null ? session.promptCode() : "", status);
+        State snapshot = new State(peers, session != null, session != null ? session.promptCode() : "", status, failure == null, revoked);
+        // promptCode 也会等待会话锁。交付前再检查，不持锁调用界面。
+        if (closed) return;
         try {
             listener.changed(snapshot);
         } catch (RuntimeException ignored) {
@@ -1015,18 +1040,141 @@ public final class PairingController implements AutoCloseable {
     }
 
     /** 每次状态变化都重新读盘：列表只反映磁盘上的当前记录，已撤销的不显示。 */
-    private String reload(List<Peer> into) {
+    private String reload(List<Peer> into, List<Peer> revoked) {
         try {
             for (TrustedPeers.Peer peer : new TrustedPeers(directory).list()) {
-                if (!peer.isRevoked()) into.add(new Peer(peer.fingerprintHex(), peer.name()));
+                (peer.isRevoked() ? revoked : into).add(new Peer(peer.fingerprintHex(), peer.name(),
+                    peer.pairedAtMs(), peer.lastSuccessAtMs()));
             }
+            into.sort((a, b) -> Long.compare(b.lastSuccessAtMs, a.lastSuccessAtMs));
             return null;
         } catch (TrustedPeersException error) {
             return storeError(error);
         }
     }
 
-    private void removeNow(String id) {
+    private static TrustedPeers.Peer matching(TrustedPeers store, Peer expected, boolean revoked)
+            throws TrustedPeersException {
+        for (TrustedPeers.Peer item : store.list()) {
+            if (item.fingerprintHex().equals(expected.id) && item.pairedAtMs() == expected.pairedAtMs
+                    && item.isRevoked() == revoked) return item;
+        }
+        throw TrustedPeersException.of(TrustedPeersError.STALE, "pairing changed");
+    }
+
+    static final class Availability {
+        static final Availability UNKNOWN = new Availability("查询服务不可达", 0);
+        static final Availability INVALID = new Availability("配对或登记不可用，请重新配对", 0);
+        static final Availability UNAVAILABLE = new Availability("在线状态暂不可用，请稍后刷新", 0);
+        static final Availability OFFLINE = new Availability("登记已过期", 0);
+        final String label;
+        final long lease;
+        final long expires;
+        private Availability(String label, long expires) { this(label, expires, expires); }
+        private Availability(String label, long expires, long lease) {
+            this.label = label;
+            this.expires = expires;
+            this.lease = lease;
+        }
+        String afterExpiry(long now) { return now >= lease ? OFFLINE.label : UNAVAILABLE.label; }
+
+        static Availability result(RendezvousClient.Kind kind, RendezvousClient.Reason reason, long lease,
+                                   long callExpires, long now) {
+            if (reason == RendezvousClient.Reason.REJECTED || reason == RendezvousClient.Reason.EXPIRED)
+                return UNAVAILABLE;
+            if (reason == RendezvousClient.Reason.IDENTITY) return INVALID;
+            if (kind == RendezvousClient.Kind.OFFLINE) return OFFLINE;
+            if (kind != RendezvousClient.Kind.ONLINE && kind != RendezvousClient.Kind.PENDING_CALL) return UNKNOWN;
+            if (lease <= now) return OFFLINE;
+            if (lease - now > 90000) return UNKNOWN;
+            if (kind == RendezvousClient.Kind.ONLINE) return new Availability("在线（可尝试呼叫）", lease);
+            return callExpires <= now ? UNAVAILABLE : new Availability("在线 · 正在协商", Math.min(callExpires, lease), lease);
+        }
+
+        static Availability result(RendezvousClient.Kind kind, long expires, long now) {
+            return result(kind, RendezvousClient.Reason.NONE, expires, 0, now);
+        }
+    }
+
+    // Worker only. A list refresh never calls dial, initializes WebRTC or creates an identity.
+    Availability lookup(Peer expected) {
+        return lookup(expected, (endpoint, route, signer) -> {
+            RendezvousClient.Outcome outcome = new RendezvousClient(
+                RendezvousClient.endpoint(endpoint, false), route, signer, clock).lookup();
+            return Availability.result(outcome.kind(), outcome.reason(), outcome.expiresAt(),
+                outcome.call() == null ? 0 : outcome.call().expiresAt(), clock.nowMs());
+        });
+    }
+
+    interface Lookup {
+        Availability query(String endpoint, String route, RendezvousClient.Signer signer);
+    }
+
+    Availability lookup(Peer expected, Lookup lookup) {
+        if (closed || endpoints == null) return Availability.INVALID;
+        try {
+            String address = readEndpoint().endpoint;
+            if (address == null) return Availability.INVALID;
+            DeviceKey key = identity.open();
+            DeviceKeyPublic own = key.load();
+            String fingerprint = hex(own.fingerprint());
+            if (!fingerprint.equals(readMarker().fingerprint)) return Availability.INVALID;
+            TrustedPeers store = new TrustedPeers(directory);
+            TrustedPeers.Peer record = matching(store, expected, false);
+            Presence.Target target = Presence.target(key, own.x963(), store, expected.id,
+                record.publicKey().x963(), expected.pairedAtMs);
+            PairedRouteStore routes = new PairedRouteStore(directory, key, own.x963(), store);
+            String route = routes.load(target, address);
+            if (closed || route == null) return Availability.INVALID;
+            Availability result = lookup.query(address, route, (op, session, deadline) -> {
+                if (closed || op != Presence.Operation.LOOKUP)
+                    throw PresenceException.of(PresenceError.FORBIDDEN_OPERATION, "lookup");
+                return Presence.sign(key, store, target, op, session, deadline, clock);
+            });
+            if (closed || !fingerprint.equals(readMarker().fingerprint)
+                    || !route.equals(routes.load(target, address))) return Availability.INVALID;
+            return result;
+        } catch (Exception unavailable) { return Availability.INVALID; }
+    }
+
+    void rename(Peer expected, String note) {
+        run(() -> {
+            try {
+                TrustedPeers store = new TrustedPeers(directory);
+                store.rename(matching(store, expected, false).publicKey(), note.trim());
+                publish("电脑备注已更新");
+            } catch (TrustedPeersException error) { publish(storeError(error)); }
+        });
+    }
+
+    void revokeForRepair(Peer expected) {
+        run(() -> {
+            try {
+                TrustedPeers store = new TrustedPeers(directory);
+                DeviceKeyPublic key = matching(store, expected, false).publicKey();
+                store.revoke(key, clock.nowMs());
+                publish(forgetRoute(key) ? "已撤销旧配对，请导入同一台 Mac 的新邀请" : "已撤销旧配对，但本地路由未能清理");
+            } catch (TrustedPeersException error) { publish(storeError(error)); }
+        });
+    }
+
+    void forgetAll(State expected) {
+        run(() -> {
+            try {
+                TrustedPeers store = new TrustedPeers(directory);
+                if (store.list().size() != expected.peers.size() + expected.revoked.size())
+                    throw TrustedPeersException.of(TrustedPeersError.STALE, "pairing changed");
+                for (Peer peer : expected.peers) matching(store, peer, false);
+                for (Peer peer : expected.revoked) matching(store, peer, true);
+                store.forgetAll();
+                publish(forgetRoute(null) ? "已移除全部电脑" : "已移除全部电脑，本地路由未能清理");
+            } catch (TrustedPeersException error) { publish(storeError(error)); }
+        });
+    }
+
+    void forget(Peer expected) { run(() -> removeNow(expected.id, expected.pairedAtMs)); }
+    private void removeNow(String id) { removeNow(id, 0); }
+    private void removeNow(String id, long pairedAtMs) {
         if (closed) return;
         String outcome;
         DeviceKeyPublic removed = null;
@@ -1039,7 +1187,7 @@ public final class PairingController implements AutoCloseable {
                     break;
                 }
             }
-            if (found == null) {
+            if (found == null || (pairedAtMs != 0 && found.pairedAtMs() != pairedAtMs)) {
                 outcome = "未找到这台电脑";
             } else {
                 store.forget(found.publicKey());
@@ -1063,7 +1211,9 @@ public final class PairingController implements AutoCloseable {
         try {
             DeviceKey key = identity.open();
             DeviceKeyPublic own = key.load();
-            new PairedRouteStore(directory, key, own.x963(), new TrustedPeers(directory)).forget(peerKey);
+            PairedRouteStore routes = new PairedRouteStore(directory, key, own.x963(), new TrustedPeers(directory));
+            if (peerKey == null) routes.forgetAll();
+            else routes.forget(peerKey);
             return true;
         } catch (DeviceKeyException | TrustedPeersException | PairedRouteStore.Failure | RuntimeException error) {
             return false;

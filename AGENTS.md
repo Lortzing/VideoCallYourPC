@@ -51,7 +51,7 @@
 - dial 的截止时间取 30 秒上限与本次 Mac 在线租约的较早值。续租不能改写已签名的截止时间。用 test/presence.js 和 test/rendezvous.js 同时核验。
 - 画面传输见 native/ScreenStream.swift、native/RTC/ScreenChannel.swift、android/src/ScreenReceiver.java 和 rtc/android/ScreenChannel.java。Swift 与 Java 必须一致拒绝跳号、重放、错位和越界。test/screen-stream.sh 的 Mac 来电测试不可调用 accept 或真实录屏。只准向 test/SDPPartner.swift 管道发送合成图像。
 - build-native.sh --rtc 和 test/rtc-apple.sh 共用 rtc/apple/extract.sh。Apple WebRTC 桥接位于 native/RTC，由编译器按 SDK 是否存在选择。保留默认 VC1 无 SDK 构建。勿将调试包或 SDK 提交到 Git。
-- Android 转屏由 MainActivity 处理，实际进入后台仍在 onStop 释放连接。android/build.sh 核验打包后的 configChanges。DirectPeer 收包队列按最大画面的分片数计算，保留独立字节上限。test/rtc-android.sh 覆盖暂停消费时整帧突发与超限关闭。
+- Android 转屏由 MainActivity 处理，通话中返回两次才挂断。已显示首帧、已协商 VCB1、前台服务已就绪且屏幕未锁定时，切换应用保留直连，隐藏时不使用麦克风或播放音频，不传画面，锁屏、熄屏或任务移除仍结束。android/build.sh 核验打包后的 configChanges。DirectPeer 收包队列按最大画面的分片数计算，保留独立字节上限。test/rtc-android.sh 覆盖暂停消费时整帧突发与超限关闭。
 - N03 业务回归用 `bash test/rendezvous-client.sh`。Swift 和 Java 客户端只在显式测试配置下允许回环 HTTP。test/LiveDial.swift 与 android/test/LiveDial.java 的管道仅引导合成邀请、回环服务位置、带外核对摘要和同步信号。协商必须经过真实 /v1，禁止把私钥、请求体或响应体写到日志。
 - 一个配对使用一个 RendezvousFlow，Android 每次拨号创建独立 RendezvousDial。停止先使本地结果失效，收到的描述必须验签。换钥用宿主 replace(oldId,phoneKey) 关闭旧路由。禁止把登记、通道交接或出画面当作自动接听授权。
 - Mac 等待来电用 RendezvousFlow.waitForIncoming，双方等待签名描述用 waitForDescription。测试仅用注入时钟与隔离回环，覆盖退避、取消、撤销登记和截止时间。原生交接前核对 UI_REVIEW.md 与 GEMINI_UI_V2.md，演示状态不能直接作为授权。
@@ -68,3 +68,49 @@
 - 变异测试必须在 .local 下的独立源码副本中运行。不能临时改动共享源码再恢复，否则联合编译可能读取变异版本。
 - Android 已配对拨号只用 TrustedDial 的公开构造器，传私有目录、已配置的 HTTPS 地址、工厂和 STUN 配置。显式路由仅供包内兼容测试。bash test/rtc-android.sh 检查入口可见性、路由重读和交付前复核。
 - Apple 已配对待机和拨号用 TrustedRendezvous，每轮从私有目录加载身份、配对和已存路由。用 bash test/rendezvous-client.sh 检查取消、交付前复核、挂断与下线，保留两种地址族的 --controllers 联调。交付信令会话不能作为采集授权。
+- Apple 设备列表应调用 Call.startPaired(peerID:pairing:)。PairedCall 在认领前用 recheck，之后用 recheckMedia；仅已认领通道可超过协商期限。手动接听前禁止采集，释放中禁止重拨。bash test/screen-stream.sh 检查无交互撤销和迟到连接。bash test/rtc-apple.sh 的 --paired 使用真实 SDK、合成身份与信令，Mac 只到响铃，合成画面单独传输。不得将 RTC_PEER_LOOP 用于 App。
+- 修改配对状态交付后运行 bash test/pair-controller.sh。保留 Android 的 close-during-reload 和 enrolled-timeout-close，不能在状态锁内调用界面。Apple 的未落盘撤销须阻断呼叫。测试只使用临时目录与回环。
+- 三端设备列表沿用 Gemini 的 UI_HANDOFF_V2.md。Mac 仅为选中手机开启待机。多次授权只允许在重新核对后开启新一轮。iOS 在 SwiftUI 应用同一图像后等显示刷新，Android 在 ImageView 绘制后复核会话再回执。不得将 ACK 作为用户实际看到的证据。保留手动 VC1 入口和无信令时的禁用原因。
+- Android MainActivity 通过 PairedCalls 管理本轮，SignalConfig 共用安装包内的配置。默认版编译 android/src/noRtc/PairedDialer.java，RTC 版编译 rtc/android/PairedDialer.java，二者不能混用。回归运行 bash test/rtc-android.sh、bash build-native.sh 和 bash build-native.sh --rtc，校验 test/rtc-apk.py。退出、挂断、撤销和过期回调必须关闭待拨号与已交付连接。
+- bash test/rtc-apple.sh 中 --paired-screen 在 RTC_PEER_LOOP 编译条件下模拟同一通呼叫的首帧，禁止调用真实 accept、录屏或系统授权。bash test/rtc-apple.sh --paired-only 重复四组配对回环。完整回归仍用无参数脚本。
+- direct/registration-store.js 为 enrollOnly 回环服务和 HTTPS 信令服务提供单 Mac 登记库。使用 Node 内置 node:sqlite，测试运行 node --test test/enrollment-http.js test/enrollment.js test/rendezvous.js。只在临时目录中重启测试进程，仅通过管道传递合成 Mac 公钥及回环服务位置。禁止持久化在线租约、挑战、协商、签名、SDP 和媒体。
+
+- 正式信令入口 direct/https-service.js 见 DEPLOY_SIGNAL.md。--check 只做本地预检。回归仅用 node --test test/https-service.js 和 bash test/presence.sh 的临时 TLS 证书和合成身份，不能关闭证书校验。Mac 只为显式启动的已配置配对导出 signal-owner.pub。禁止打印、上传或提交真实公钥、TLS 材料和数据库。
+- 可选 VC_STUN_ENDPOINT 与 VC_SIGNAL_ENDPOINT 同时设置，构建用保留测试域名离线核对，之后清空两变量重建。不可在测试访问实际 STUN。短断最多 8 秒，复核身份标记、路由、授权和当前统计后才可继续。无 TURN、无跨连接复用。运行 bash test/ice-interop.sh、bash test/rtc-android.sh 和 bash test/rtc-apple.sh。
+- 免接听由 Mac 的 StandbyGrant 绑定双端指纹和配对代次。先明确确认再授权，单次先扣后采集。撤销必须走 revokePhone，先清授权再撤可信记录。异常退出要本机逐台复核，明确重置才可清保护标记。运行 bash test/auto-admission.sh、bash test/screen-stream.sh。RTC_PEER_LOOP 只模拟接听与发送，--paired-auto、--paired-repeat 检查单次、再待机及撤销。禁止调用实际选窗、录屏、登录项注册或权限申请。
+- 同一 Call 由 Mac 窗口和 MenuBarExtra 共享。暂停、锁屏、睡眠和手动挂断要取消待机续接。指定窗口仅限手动接听，取消或选择器结果迟到不能切回主屏。Android FrameZoom 用合成几何检查，实际触控、窗口选择、菜单和登录项留到统一验收。
+- 使用项目本地 uv 环境运行 `uv run python rtc/package_signal.py`，在临时目录中测试解压副本，成功后才替换 .local/VideoCallYourPC-https.zip。只打包白名单服务端源码和说明，不能把私有目录、客户端、测试或任何身份文件打包。
+
+- 原生语音和通话扩展遵循 NATIVE_TOOLS.md 与 NATIVE_DELIVERY.md。Apple ToolWire 和 Android ToolWire 同步变更。先确认首帧，再允许配置和工具。语音按住、松开、切后台、短断与新配置隔离。Mac 只能使用明确指定的输出设备，禁止替用户安装、切换声卡、申请授权或自动恢复录音。iOS 画面和画板用 DisplayInterval，Android 使用实际绘制事件，不能推断用户看到或听到。
+- 原生悬浮球通过同进程 NativeAssistant 持有本轮闭包，无接听、配对或开启调度能力。只允许本机明确开启文字调度。Mac 任务服务使用应用内资源和现有 Node，私有 IPC，不开端口。收件箱按双端身份与本轮配对隔离，重发按消息去重。禁止把真实任务、收件箱、声音、图形或标识写到测试输出。
+- 运行 bash test/native-media.sh、bash test/native-board.sh、bash test/native-tasks.sh、bash android/test-tools.sh、bash test/direct.sh。Skydive 只用注入替身，AppleScript 只编译，通话仅合成媒体。包内调度回归用 .local/native-tasks/check apps 或 apps-rtc，仅创建临时暂停数据。build-native.sh 才会将辅助程序和调度资源一起签入 Mac 包。更新旧版共用 tasks.js 后重跑浏览器回归。
+- RTC 选中对改变和断线各有代次。拒绝候选后立即封闭外层门禁，不能用旧统计放行。复核 bash test/ice-interop.sh、bash test/rtc-apple.sh --paired-only 及完整 SDK 回归。SDK 仅输出固定阶段，保留出站沙盒。
+- rtc/package_native.py 只整理清空信令及 STUN 配置后的两套本地构建，取代归档前必须解压复验。使用项目本地 uv Python 3.11 和构建用 BUILD_TOOLS。确认 Android 清单与 Apple 版本一致。不得打包个人配置或签名密钥，不得安装或发布。
+
+- 0.4.0（构建 2）按 PROJECT_PLAN.md 第 10 节统一验收。开发时只做合成扫码、替身和隔离回环。不得启动实际相机、录屏、真实语音、Skydive 或任务。保留系统权限流程、既有界面设计及旧版入口。公网部署延后。
+- Apple 近期接口偏好只用于签名前重新排列本端新收集的候选。保留 ICE 优先级、完整候选、签名和统计证明，不记录地址或哈希。双端签名查询及 Mac 注销登记用 bash test/presence.sh、bash test/rendezvous-client.sh、bash test/rtc-apple.sh 验证。注销只认当前服务、当前代次，失败不阻止本机撤销。严禁将退役签名、路由或服务配置写入测试输出。
+- 多台待机只允许同组唯一胜者接听。含自动授权时先 reserve 后连接，释放后清理整个组标记。用 bash test/auto-admission.sh 和 bash test/screen-stream.sh 检查独占、异常退出、迟到交接、撤销及停止失败。CaptureLifetime 必须等待正在启动或关闭的屏幕与共享源音频。
+- 画面 VCH1 见 NATIVE_TOOLS.md。运行 bash test/screen-codec.sh、bash android/test-video.sh 和 bash test/native-regression.sh --sdk。只允许 VideoToolbox 合成图，Swift 到 JVM 的帧仅走匿名管道，不能写入文件或终端。区分 JVM 格式检查、SDK 传输和实体设备 MediaCodec 播放。
+- 任务配置恢复工具 rtc/task-settings.js 仅限用户主动在私有目录运行。开发测试用临时库，禁止读写用户库。node --test test/native-tasks.js test/desk.js 覆盖暂停、未知结果、撤销、转义长度和 Unicode。不得打包 task-settings-v1.json 或任何私有数据。
+- rtc/package_native.py 从 PROJECT_PLAN.md 第 10 节生成空白 acceptance.csv、network.csv。检查每平台的项目和轮次，禁止填写模拟结果或身份信息。信令归档的合成 TLS 回归应验证签名注销、重放拒绝和注销后重启。
+- 验收汇总运行项目本地 uv 环境的 python test/acceptance_report.py，仅读写内存合成行。实际填表需用户统一验收后再汇总。不得将实测表或原始字段提交到 Git。
+- 网络表单独统计首帧和动态画面，严格解析 CSV，首帧计时保留中位数精度，损坏记录须拒绝生成不完整报告。
+- X04 预检从项目根目录用本地 uv 环境执行 python rtc/iphone_device.py --prepare 和 python test/iphone-device.py。需已有默认及 RTC 两套 iPhone 产物。默认构建仍不签名。--sign 只用于用户已选团队并明确允许的本地开发签名，不使用自动注册设备或远程更新描述文件的选项。--verify 只能证明签名与配置匹配，不代表目标手机可安装。rtc/DevelopmentProfile.swift 使用 Security.framework 只对照签名叶证书和必要权限，不打印身份、设备、证书或原始输出。开发包留在 .local，禁止纳入离线归档。
+
+- Mac 的 VC1 和 VCP2 共用 LocalAddress.preferred，创建前重新枚举。只对 en 系列接口的合格私网地址自动选择，公网、VPN、虚拟桥保留手动入口。用 bash test/direct.sh 检查合成多网卡与 IPv4/IPv6 回环。主界面与可选浮窗复用同一 AssistantSession，首帧前禁止发送；控制中心之外不得启用文字调度。回归用 bash test/native-board.sh 和 bash test/screen-stream.sh。
+- 默认版和 RTC 版共用独占任务库。占用时只能重试 load，取得锁后重新读取配对列表再同步，不能依赖旧收件人撤销任务。bash test/native-tasks.sh 使用临时私有目录验证占用、别名路径、重连、空库保护和草稿。不可重置用户库或终止其他实例来通过测试。
+- Android 离线朗读只在提交前尝试可用的本地声音。禁止自动下载、联网合成和失败重播。bash android/test-tools.sh 和 bash android/test-video.sh 分别检查声音选择、固定失败阶段与计数。采集块数不代表 Mac 实际出声，画面超时提示只描述停留阶段。
+- 语音引擎初始化成功后立即切换到声音加载阶段，以便枚举或加载超时时能正确归类。
+- 本轮用户明确授权按所给三张参考图直接合并 Mac 设备页。侧栏选择只负责展示，不能代为授权或开启待机。临时会话不能沿用可信手机名称，组待机只能从完整列表启用。通话中保留跨页挂断和单台撤销，按设备及配对时间复核。
+- Skydive 使用 AXSelectedText 插入，缺少可写插入接口时才用 AXValue，失败不二次写入。只在没有可识别发送按钮时向复核后的 PID 发一次回车。bash test/native-tasks.sh 的 RETURN_RECEIPT_TEST 仅核对合成回执，不注入事件。不得代发仍在输入框中的旧草稿。
+- 备用朗读按 NATIVE_TOOLS.md 中的 S-v8、V、T 执行。仅允许本轮手机在本机尚未播放时请求一次，禁止用共享源音轨传输。运行 bash android/test-tools.sh 和 bash test/native-media.sh 核对分片、跨配置隔离、取消及合成 PCM。实际设备的中文声音可用性与实际听感需分开验收。
+- Mac 首帧后分别计时准备、发送和确认。晚到的发送完成回调不得覆盖已收到的 ACK。Android 仅在画面可见时保持屏幕常亮，退出通话复原。用 bash test/screen-stream.sh、bash test/direct.sh、bash android/test-video.sh 与 bash test/rtc-apple.sh --paired-only 回归。
+- Mac 原生文字调度只在新任务到点、独占输入且明确启用时整理旧草稿。只有最近 24 小时本机未导入的失败记录符合限定状态、原文逐字一致、与新任务不同，才可在单独的 archive 阶段移出旧文。先持久化一次性标志，保留失败记录及原文，跨脚本核对 PID；禁止用旧文提交或改写不匹配草稿。检查输入框始终只读。明确未写入的忙碌状态每 15 秒复查，沿用原一小时截止，写入后或结果未知不重试。用 bash test/native-tasks.sh、osacompile 和回环 test/tools.js、test/features.js 验证，独立验收真实 Skydive。
+- 本轮用户授权沿用现有三端原生组件实现设置。画质 G/Y 只跟随首帧后的 C-v8，契约见 NATIVE_TOOLS.md。只保存本机偏好，不保存对端覆盖或权限。自动接听始终从主屏开始，整屏通话换屏须在 Mac 确认当前 displaySession，旧流和源音频必须停妥，单窗口不得扩大范围。用 bash test/screen-codec.sh、bash test/screen-stream.sh、bash test/native-media.sh、bash android/test-tools.sh、bash android/test-video.sh 和隔离回环复核。回执速率和目标上限须分开报告。
+- Mac 备用音色与 iOS 朗读使用 ReplyVoices，Android 仅排序已安装离线声音。测试只用合成 PCM 与声音元数据，不自动试听。Skydive 写入后只可在同 PID 有限复查控件就绪状态，严禁重新激活、重新写入、点击或回车后重试。写后错误不得进入写前等待。旧 draft 和细分失败阶段仍须满足原文、时限及一次性整理条件。运行 bash test/native-tasks.sh 并用 osacompile 编译检查。
+
+- Mac 主窗口两栏按可用尺寸布局，只重置通话页滚动身份。回归需覆盖语音编辑器聚焦、滚到页尾、手机挂断、返回全部设备和再次呼叫，禁止通过重建整个根视图触发系统清理。Android 横竖屏和后台协议用 bash test/screen-stream.sh、bash test/direct.sh、bash test/rtc-android.sh、bash android/test-tools.sh 验证。保留首帧门禁，VC1 3/4、RTC 0x13/0x14 不得累加显示确认，后台只交换保活包和必要工具事件。具体见 NATIVE_TOOLS.md。
+- 原 Web 版音色比对见 diagnostics/edge-voice.html，node --test test/edge-voice.js 用替身检查默认语音和显式选择分离。不以当前朗读列表证明历史音色。网页对比页和自动化测试不得将通话文本转给在线朗读服务。
+- Android 固定例句对比入口在「我的电脑 → 语音试听」。CallAudio.previewDefault 不能接受外部文字、选择或下载声音、修改系统默认值。系统未列出声音时只允许固定示例走未知默认引擎。通话的 S 文本仍须经 OfflineSpeech 过滤，失败后按原条件请求 Mac 离线合成。关闭试听、进入通话及退后台要使迟到回调失效。用 node --test test/edge-voice.js 和 bash android/test-tools.sh 核查示例一致、空列表及离线选择。
+- 原生微软在线声音仅限 Mac 在「画面与声音」明确选择晓晓或晓伊后点击试听或发送语音。默认保留离线路径。Mac 先核对本次配置的 M 能力回执才提交回复。手机 V 请求、收件箱、画板和定时任务均不能触发在线合成。不得记录正文、媒体、原始服务异常或自动换声。客户端只播放已收到的 M，不请求联网朗读。
+- 依赖锁见 speech/uv.lock，准备和验证见 NATIVE_TOOLS.md。离线检查运行 bash android/test-tools.sh、bash test/native-media.sh、bash test/native-board.sh 及 speech.test_render。test/NaturalVoiceSample.swift 仅在显式授权时单独用 --fixed-sample 联网，不能加入普通回归或传真实文本。实际播放与音色需另行核对。

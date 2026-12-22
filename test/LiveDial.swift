@@ -185,6 +185,10 @@ private struct EnrollmentLoop: RendezvousTransport {
             try await Task.sleep(for:.milliseconds(5))
         }
         guard java.terminationStatus == 0 else { throw Failure.invalid }
+        let retirement = try RendezvousClient(endpoint:url,routeID:route,signer:signer,
+            target:target(host),nowMs:clock,testLoopbackPort:UInt16(url.port!)).prepareRetirement()
+        guard await retirement(), !(await retirement()) else { throw Failure.invalid }
+        print("Mac signed route retirement and replay rejection passed")
         if controllers { print("Paired controllers and reopened trust records verified") }
         print("Swift Mac / JVM phone VCP2 challenge handoff, dual-signed enrollment, route reload, HTTP dial, signed SDP, both hangups and stale offer rejection passed")
     }

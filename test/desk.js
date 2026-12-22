@@ -529,7 +529,9 @@ test('sanitized UI failures distinguish lookup, unsent draft and uncertain click
   ['error:click:-1728',/状态不明/],['error:receipt:-25211',/不自动重发/],['error:private:123',/状态不明/],
   ['background',/切到前台.*未输入/],['unfocused',/未获得焦点/],['lostFocus',/焦点已改变.*草稿/],
   ['returnDenied',/辅助功能权限/],['returnUnknown',/回车.*不自动重发/],['helper',/未提交/],
+  ['returnDraft',/原文仍在输入框.*不自动重发/],['returnChanged',/内容发生变化.*不自动重发/],
   ['error:input:-1700',/读取指令.*未提交/],['noWindow',/窗口.*未提交/],['notRunning',/进程.*未提交/],
+  ['draftEditor',/已写入.*输入框未就绪/],['draftBusy',/已写入.*生成/],['draftAmbiguous',/不唯一/],
   ['noButton',/没有找到发送按钮.*草稿/],['disabledButton',/按钮不可用.*草稿/],['mismatch',/不一致.*草稿/]]){
   const {tasks,setTime}=simulator()
   let calls=0
@@ -578,4 +580,42 @@ test('no Return after button, focus failure, invalid handoff, or loss of receipt
  await assert.rejects(unavailable('test'),e=>e.stage==='helper')
  await assert.rejects(unavailable('  '),e=>e.stage==='invalidInput')
  assert.equal(writes,0)
+})
+
+test('read-only checks and archive keep text off argv and never invoke submit',async()=>{
+ const {skydiveInput}=await import('../tasks.js')
+ const calls=[]
+ const io=skydiveInput(async(command,args,stdin)=>calls.push({command,args,stdin}))
+ const original='  本机模拟草稿\n第二行'
+ await io.check();await io.check(original);await io.archive(original,'42')
+ assert.deepEqual(calls.map(c=>[c.args,c.stdin]),[
+  [['task.applescript'],''],[['task.applescript','compare'],original],
+  [['task.applescript','archive','42'],original]])
+ assert.ok(calls.every(c=>c.command==='/usr/bin/osascript'))
+})
+
+test('the archive PID is pinned through submit and a mismatched handoff cannot send Return',async()=>{
+ const calls=[]
+ const dispatch=createSkydiveDispatcher(async()=>{},async(command,args)=>{
+  calls.push(args);return 'return:99'
+ })
+ await assert.rejects(dispatch('next','42'),e=>e.stage==='lostFocus')
+ await assert.rejects(dispatch('next','42x'),e=>e.stage==='invalidInput')
+ assert.deepEqual(calls,[['task.applescript','submit','42']])
+})
+
+test('loss between preflight and writing can wait; after writing the same task never runs again',async()=>{
+ for(const stage of ['noWindow','notRunning','processChanged','occupiedDraft','draft','draftProcess','draftWindow','draftEditor','draftAmbiguous','draftBusy','draftVoice','returnSetup','returnDraft','returnUnknown','timeout']){
+  let calls=0,time=100
+  const tasks=createTasks({db:{tasks:[]},save(){},now:()=>time,input:{check:async()=>'ready'},
+   dispatch:async()=>{if(++calls===1)throw Object.assign(Error('synthetic'),{stage});return 'button'}})
+  tasks.change({...periodJob,limit:1})
+  const [job]=tasks.list()
+  time=job.next;await tasks.tick()
+  const safe=['noWindow','notRunning','processChanged','occupiedDraft'].includes(stage)
+  assert.equal(job.sending,false);assert.equal(job.enabled,safe)
+  time+=14999;await tasks.tick();assert.equal(calls,1)
+  time++;await tasks.tick();await tasks.tick()
+  assert.equal(job.submitted,safe?1:0);assert.equal(calls,safe?2:1)
+ }
 })

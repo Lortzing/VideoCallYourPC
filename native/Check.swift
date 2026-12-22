@@ -3,6 +3,20 @@ import AppKit
 import CoreImage
 @main struct Check {
     @MainActor static func main() async throws {
+        let wifi = LocalAddress(name: "en0", address: "192.168.20.3")
+        let lan = LocalAddress(name: "en5", address: "10.0.0.3")
+        let v6 = LocalAddress(name: "en0", address: "fd00::1")
+        let manual = [LocalAddress(name: "utun1", address: "10.0.0.2"),
+                      LocalAddress(name: "bridge0", address: "192.168.64.1"),
+                      LocalAddress(name: "feth3", address: "192.168.1.3"),
+                      LocalAddress(name: "en0", address: "2001:db8::1"),
+                      LocalAddress(name: "en1", address: "169.254.1.1")]
+        precondition(LocalAddress.preferred(in: manual, primary: "utun1") == nil)
+        let choices = manual + [lan, v6, wifi]
+        precondition(LocalAddress.preferred(in: choices, primary: "en5") == lan)
+        precondition(LocalAddress.preferred(in: choices, primary: "utun1") == wifi)
+        precondition(LocalAddress.preferred(in: choices.reversed(), primary: nil) == wifi)
+        precondition(LocalAddress.preferred(in: [v6], primary: nil) == v6)
         for invalid in ["0.0.0.0","127.0.0.1","::1","fe80::1","169.254.1.1","ff02::1","224.0.0.1"] {
             precondition(!LocalAddress.eligible(invalid))
         }
@@ -15,6 +29,12 @@ import CoreImage
                 let png = image.representation(using:.png,properties:[:])!
                 let result = try InvitationQR.extractKind(png)
                 precondition(result == kind && InvitationQR.classify(text) == kind)
+                precondition(InvitationQR.scanned([text]) == kind)
+                precondition(InvitationQR.scanned([text, text]) == nil)
+                precondition(InvitationQR.scanned([text, nil]) == nil)
+                precondition(InvitationQR.scanned([nil]) == nil)
+                precondition(InvitationQR.scanned(["unknown"]) == nil)
+                precondition(InvitationQR.scanned([text + String(repeating: " ", count: 161)]) == nil)
                 let child = Process(), pipe = Pipe()
                 child.executableURL = URL(fileURLWithPath:"/usr/bin/java")
                 child.arguments = ["-Djava.awt.headless=true","-cp",
@@ -97,16 +117,35 @@ import CoreImage
             pipe.fileHandleForWriting.closeFile()
         }
         try await host.authenticate()
-        for red in [true,false,true] {
+        for (index, red) in [true,false,true].enumerated() {
             let image = CIImage(color:red ? .red : .blue).cropped(to:CGRect(x:0,y:0,width:320,height:200))
             try await host.send(context.jpegRepresentation(of:image,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!)!)
             let reply = try await host.receive()
             precondition(reply == Data([2]))
+            if index == 0 {
+                let config = ToolPacket.backgroundConfigID(), board = UUID()
+                try await host.send(ToolPacket(.config, config, Data([3])).bytes)
+                let pcm = Data(repeating: 3, count: 1280)
+                try await host.send(ToolPacket(.source, config, pcm).bytes)
+                for item in try ToolPacket.drawing(Data(repeating: 32, count: 60000), id: board) {
+                    try await host.send(item.bytes)
+                }
+                for expected in [ToolPacket(.press, config, Data([1])), ToolPacket(.mic, config, pcm),
+                                 ToolPacket(.press, config, Data([0])), ToolPacket(.receipt, board, Data([1]))] {
+                    let packet = try ToolPacket(await host.receive(), fromPhone: true)
+                    precondition(packet == expected)
+                }
+                for response: UInt8 in [3,3,4] {
+                    try await host.send(Data([4]))
+                    let heartbeat = try await host.receive()
+                    precondition(heartbeat == Data([response]))
+                }
+            }
         }
         host.close()
         child.waitUntilExit()
         precondition(child.terminationStatus == 0)
-        print("Swift and JVM direct connection passed")
+        print("Swift and JVM encrypted screen, PCM and fragmented tool records passed")
     }
 }
 #endif

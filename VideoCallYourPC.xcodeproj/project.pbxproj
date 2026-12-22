@@ -30,12 +30,16 @@
     CODE_SIGN_STYLE = Automatic;
     GENERATE_INFOPLIST_FILE = YES;
     INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于与已邀请的设备直接连接";
+    "INFOPLIST_KEY_NSCameraUsageDescription[sdk=iphoneos*]" = "仅在你选择扫码时识别 Mac 的配对或临时邀请二维码";
+    "INFOPLIST_KEY_NSCameraUsageDescription[sdk=iphonesimulator*]" = "仅在你选择扫码时识别 Mac 的配对或临时邀请二维码";
+    INFOPLIST_KEY_NSMicrophoneUsageDescription = "仅在你主动按住说话时向已连接的 Mac 发送语音";
+    INFOPLIST_KEY_NSAppleEventsUsageDescription = "在本机明确授权后检查或操作 Skydive 的语音与文字输入控件";
     INFOPLIST_KEY_UILaunchScreen_Generation = YES;
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
     PRODUCT_BUNDLE_IDENTIFIER = com.lortzing.VideoCallYourPC;
     PRODUCT_NAME = VideoCallYourPC;
     MARKETING_VERSION = 0.4.0;
-    CURRENT_PROJECT_VERSION = 1;
+    CURRENT_PROJECT_VERSION = 2;
     SDKROOT = auto;
     SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";
     MACOSX_DEPLOYMENT_TARGET = 14.0;

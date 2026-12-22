@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>VCYP · 对比网页朗读</title>
+<style>
+:root{color-scheme:light dark;font:16px/1.6 system-ui,sans-serif}
+body{max-width:32rem;margin:auto;padding:2rem 1.2rem}
+h1{font-size:1.6rem;margin:0 0 1.2rem}h2{font-size:1.1rem;margin:2rem 0 .6rem}
+small,p{opacity:.8}blockquote{margin:1rem 0;padding:1rem;border-radius:14px;background:#80889920}
+button,select{font:inherit;border-radius:12px;padding:.65rem;border:1px solid #8993a955}
+select{width:100%;margin-bottom:.6rem}button{min-height:48px;cursor:pointer}
+#original{background:#2856cf;color:white;flex:1}div{display:flex;gap:.5rem}
+output{display:block;margin-top:1rem;overflow-wrap:anywhere}
+</style>
+<main>
+<small>VideoCallYourPC　/　声音对比</small>
+<h1>用手机 Edge 试听</h1>
+<blockquote id="sample">你好，我是你的通话助手。数字测试，一二三。</blockquote>
+<p>先听旧版的默认读法，再对照下方中文声音。本页只读固定例句，不读取通话。浏览器可能使用在线朗读服务，点播放后才会朗读。</p>
+<div><button id="original">试听旧版默认读法</button><button id="stop">停止</button></div>
+<output id="status" aria-live="polite">尚未播放</output>
+<h2>可选声音</h2>
+<p id="details" aria-live="polite"></p>
+<section id="options" hidden>
+<label for="voices">选择一个声音试听</label>
+<select id="voices"></select>
+<button id="play" disabled>播放所选声音</button>
+</section>
+<button id="refresh">刷新列表</button> <button id="expand" hidden>显示全部语言</button>
+<small>列表来自当前浏览器。系统默认标记不能证明网页当年选用了这个声音。页面不会上传或保存列表。</small>
+</main>
+<script>
+'use strict'
+const byId = id => document.getElementById(id)
+const synth = window.speechSynthesis
+const statusLine = byId('status'), menu = byId('voices')
+let voices = [], active, expanded = false
+function refresh() {
+  const previous = menu.value
+  let all = []
+  try { all = Array.from(synth?.getVoices() || []) } catch {}
+  const chinese = all.filter(v => /^(zh|cmn|yue|zho|chi)([-_]|$)/i.test(v.lang))
+  voices = expanded ? all : chinese
+  byId('expand').hidden = all.length === chinese.length
+  byId('expand').textContent = expanded ? '只看中文' : '显示全部语言'
+  byId('options').hidden = voices.length === 0
+  menu.replaceChildren()
+  for (const [index,v] of voices.entries()) {
+    const option = document.createElement('option')
+    option.textContent = [v.name || '未命名声音 ' + (index + 1), v.lang || '未标明语言', v.localService ? '本机' : '远程', v.default ? '默认' : ''].filter(Boolean).join(' · ')
+    option.value = v.voiceURI
+    menu.append(option)
+  }
+  if (voices.some(v => v.voiceURI === previous)) menu.value = previous
+  menu.disabled = byId('play').disabled = !voices.length
+  byId('details').textContent = !all.length
+    ? '浏览器没有返回声音列表。可以直接试听默认读法，无需选择。'
+    : '共 ' + all.length + ' 个声音，其中 ' + chinese.length + ' 个标为中文。'
+      + (!chinese.length ? ' 可以展开全部语言检查。' : '')
+}
+function stop() {
+  active = null
+  synth?.cancel()
+  statusLine.textContent = '已停止'
+}
+function play(voice) {
+  if (active) stop()
+  try {
+    const u = new SpeechSynthesisUtterance(byId('sample').textContent)
+    u.lang = 'zh-CN'
+    if (voice) u.voice = voice
+    active = u
+    const title = voice ? voice.name : '网页默认读法'
+    statusLine.textContent = title + ' · 等待响应'
+    u.onstart = () => { if (active === u) statusLine.textContent = title + ' · 朗读中' }
+    u.onend = () => { if (active === u) { active = null; statusLine.textContent = title + ' · 浏览器报告播放结束' } }
+    u.onerror = () => { if (active === u) { active = null; statusLine.textContent = title + ' · 朗读失败' } }
+    synth.speak(u)
+  } catch { active = null; statusLine.textContent = '当前浏览器无法朗读' }
+}
+byId('original').onclick = () => play()
+byId('play').onclick = () => { if (voices[menu.selectedIndex]) play(voices[menu.selectedIndex]) }
+byId('stop').onclick = stop
+byId('refresh').onclick = refresh
+byId('expand').onclick = () => { expanded = !expanded; refresh() }
+if (synth) synth.onvoiceschanged = refresh
+else statusLine.textContent = '当前浏览器未提供网页朗读接口'
+window.addEventListener('pagehide', stop)
+refresh()
+</script>
+</html>

@@ -109,13 +109,25 @@ function actionOf(message){
  return null
 }
 
-export function enrollment({macKey,bind,revoke,now=Date.now}={}){
+export function enrollment({macKey,bind,revoke,now=Date.now,restored=[]}={}){
  if(!isKey(macKey)||typeof bind!=='function'||typeof revoke!=='function'||typeof now!=='function'){
   fail('invalid-config')
  }
  const mac=Buffer.from(macKey)
  const pairs=new Map()
  let last=-1,pending=0
+
+ // Only the local owner supplies previously committed bindings. Never
+ // reconstruct challenges, agreements, pending polls or a presence lease.
+ if(!Array.isArray(restored)||restored.length>MAX_PAIRS)fail('invalid-config')
+ const seen=new Set()
+ for(const row of restored){
+  const {phone,id}=pairKey(row.phone)
+  if(pairs.has(id)||!isRouteId(row.route)||seen.has(row.route))fail('invalid-config')
+  pairedVerifier({macKey:mac,phoneKey:phone})
+  seen.add(row.route)
+  pairs.set(id,{phone,route:row.route,rounds:new Map(),done:null})
+ }
 
  // Time must be a safe, non-decreasing integer. A rollback drops every
  // pending round; enrolled routes stay.

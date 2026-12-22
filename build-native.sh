@@ -45,6 +45,17 @@ for sdk in macosx iphoneos; do
   fi
 done
 app="$apps/Release/VideoCallYourPC.app"
+resources="$app/Contents/Resources"
+helpers="$app/Contents/Helpers"
+mkdir -p "$resources/Tasks/vendor" "$helpers"
+cp skydive.applescript "$resources/"
+mkdir -p "$resources/Speech"
+cp speech/{render.py,pyproject.toml,uv.lock} "$resources/Speech/"
+cp native-tasks.js tasks.js cron.js task.applescript "$resources/Tasks/"
+printf '%s\n' '{"private":true,"type":"module"}' > "$resources/Tasks/package.json"
+cp vendor/croner.js vendor/croner.LICENSE "$resources/Tasks/vendor/"
+swiftc SkydiveReturn.swift -o "$helpers/skydive-return"
+codesign -s - --force "$helpers/skydive-return"
 codesign -s - --force "$app"
 codesign --verify --deep --strict "$app"
 android/build.sh "$@"

@@ -197,6 +197,13 @@ import Foundation
     // MARK: - Configuration
 
     static func configuration() throws {
+        let configured = try DirectRTC.stunEndpoint("stun:stun.example.test:3478")
+        check(configured.host == "stun.example.test" && configured.port == 3478, "packaged STUN")
+        check((try? DirectRTC.stunEndpoint(nil))?.host == nil, "no default STUN")
+        for value in ["stun:s.test:0","turn:s.test:3478","stun:s.test:080","stun:s.test:80/path",
+                      "stun:s.local:80","stun:127.0.0.1:80","stun:s.test:65536","stun:S.test:80"] {
+            check((try? DirectRTC.stunEndpoint(value)) == nil, "invalid packaged STUN")
+        }
         check(try DirectRTC.configuration().iceServers.isEmpty, "no endpoint")
         check(try DirectRTC.configuration(stunHost: nil, port: 0).iceServers.isEmpty, "nil endpoint")
         let config = try DirectRTC.configuration(stunHost: "stun.example.test", port: 3478)
@@ -352,8 +359,17 @@ import Foundation
         ] {
             let rtc = try ready()
             rejects(code, label) { try rtc.selected(local: local, remote: remote) }
+            check(rtc.recovery == .ended, "outer gate sealed on invalid selection")
             dead(rtc, label)
         }
+
+        let reselection = try ready()
+        try reselection.selected(local: host, remote: host)
+        let before = reselection.selectionGeneration
+        check(current(reselection), "initial selection proof")
+        try reselection.selected(local: host, remote: host)
+        check(before != reselection.selectionGeneration && !reselection.enableRecovery(), "stale selection proof rejected")
+        check(current(reselection) && reselection.enableRecovery(), "fresh selection proof accepted")
 
         // A candidate announced on one side only cannot be used on the other.
         let oneSided = DirectRTC()
@@ -368,6 +384,38 @@ import Foundation
     }
 
     // MARK: - Connection and selection events
+
+    static func mediaRecovery() throws {
+        for expires in [false,true] {
+            let clock = Clock(), rtc = try ready(clock)
+            try rtc.selected(local: host, remote: host)
+            check(current(rtc) && rtc.enableRecovery(), "verified handoff arms recovery")
+            let old = rtc.statsCheck { check(!$0, "old statistics invalidated") }
+            let oldPath = rtc.pathGeneration
+            rtc.state(.disconnected)
+            clock.advance(6_000_000_000)
+            rtc.state(.checking)
+            rtc.state(.disconnected)
+            check(rtc.recovery == .waiting && rtc.pathGeneration == oldPath + 1, "repeated loss")
+            clock.advance(expires ? 2_000_000_000 : 1_999_999_999)
+            rtc.state(.connected)
+            old(good())
+            if expires {
+                check(rtc.recovery == .ended && !rtc.finishRecovery(), "fixed eight-second deadline")
+                rtc.state(.completed)
+                check(rtc.recovery == .ended, "late completion remains closed")
+            } else {
+                check(rtc.recovery == .checking && !rtc.finishRecovery(), "connected requires proof")
+                try rtc.selected(local: host, remote: host)
+                check(!rtc.finishRecovery(), "selection alone is insufficient")
+                check(current(rtc) && rtc.finishRecovery() && rtc.recovery == .normal, "fresh stats restore")
+                check(oldPath != rtc.pathGeneration, "in-flight stats must retry after a full recovery")
+                rtc.state(.disconnected)
+                clock.step(to: 0)
+                check(rtc.recovery == .ended, "clock rollback closes")
+            }
+        }
+    }
 
     static func events() throws {
         let rtc = try ready()
@@ -776,11 +824,23 @@ import Foundation
                         transient.replacingOccurrences(of:"prflx",with:"srflx")] {
             check((try? DirectICE.sdkPair(local:host,remote:invalid)) == nil,"incomplete base refused")
         }
+        var recent = RecentInterfaces()
+        let clock = ContinuousClock.now
+        recent.remember(RecentInterfaces.tag(host)!, for: "one", at: clock)
+        let fresh = host.replacingOccurrences(of: "51000", with: "51010")
+        let original = "v=0\r\na=\(remoteHost)\r\na=mid:0\r\na=\(fresh)\r\n"
+        let ordered = "v=0\r\na=\(fresh)\r\na=mid:0\r\na=\(remoteHost)\r\n"
+        check(recent.preferred(original, for: "two", at: clock) == original, "pair isolation")
+        check(recent.preferred(original, for: "one", at: clock) == ordered, "recent, fresh port")
+        check(recent.preferred(remoteHost, for: "one", at: clock) == remoteHost, "no reinsertion")
+        check(RecentInterfaces.tag(relay) == nil && RecentInterfaces.tag(transient) == nil, "no transient")
+        check(recent.preferred(original, for: "one", at: clock + .seconds(600)) == original, "expired")
         try recovery()
         try configuration()
         try descriptionOrder()
         try candidates()
         try events()
+        try mediaRecovery()
         try reports()
         try timing()
         try privacy()

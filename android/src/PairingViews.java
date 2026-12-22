@@ -16,7 +16,10 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -40,6 +43,7 @@ import java.util.List;
  * Pure Android framework Views (Java 8, minSdk 26), Studio Graphite x Signal Emerald.
  */
 final class PairingViews {
+    static final String SHARING = "加密直连 · Mac 共享画面";
     static final int TAB_HOME = 0;
     static final int TAB_PAIR = 1;
     static final int TAB_TEMP = 2;
@@ -54,13 +58,27 @@ final class PairingViews {
     interface Callbacks {
         void onSelectTab(int tab);
         void onPickQrImage();
+        void onScan();
         void onPasteInvite(int targetTab);
         void onStartPairing(String invitation, String name);
         void onConfirmPairing();
         void onCancelPairing();
         void onRequestForget(PairingController.Peer peer);
+        void onRename(PairingController.Peer peer);
+        void onRepair(PairingController.Peer peer, boolean revoked);
+        void onRefresh();
+        void onDiagnostics();
+        void onVoiceDemo();
+        void onVideo();
+        void onCall(PairingController.Peer peer);
         void onStartTempCall(String invitation);
+        void onRotate();
         void onHangupCall();
+        void onInbox();
+        void onTalk(boolean down);
+        void onReplay();
+        void onStopPrompt();
+        void onBoard();
     }
 
     /** Studio Graphite x Signal Emerald tokens aligned with UI_HANDOFF_V2.md. */
@@ -142,7 +160,7 @@ final class PairingViews {
     private final LinearLayout callShell;
 
     // Top bar & segmented tabs
-    private final TextView topActionBtn;
+    private final TextView inboxBtn;
     private final TextView tabHomeBtn;
     private final TextView tabPairBtn;
     private final TextView tabTempBtn;
@@ -160,6 +178,7 @@ final class PairingViews {
     private final EditText pairNameInput;
     private final EditText pairInviteInput;
     private final Button pairPickBtn;
+    private final Button pairScanBtn, tempScanBtn;
     private final Button pairPasteBtn;
     private final LinearLayout pairMismatchBox;
     private final Button pairStartBtn;
@@ -186,15 +205,23 @@ final class PairingViews {
     private final LinearLayout callTopBar;
     private final TextView callStatusText;
     private final ImageView callImage;
+    private final FrameZoom zoom = new FrameZoom();
+    private Runnable afterDraw;
     private final LinearLayout callDock;
     private final TextView callDockLabel;
-    private final Button callHangupBtn;
+    private final Button callHangupBtn, rotateBtn;
+    private final Button talkBtn, videoBtn, callInbox, boardBtn, replayBtn, stopBtn;
+    private final LinearLayout actions;
 
     private boolean pairingBusy;
     private boolean decoding;
     private boolean inCall;
     private String lastPendingName = DEFAULT_MAC_NAME;
     private List<PairingController.Peer> currentPeers = Collections.emptyList();
+    private List<PairingController.Peer> revoked = Collections.emptyList();
+    private final java.util.Map<PairingController.Peer, TextView> presence = new java.util.IdentityHashMap<>();
+    private final java.util.Map<PairingController.Peer, String> labels = new java.util.IdentityHashMap<>();
+    private String pairedCallProblem = "正在检查呼叫配置…";
 
     PairingViews(Context context, Callbacks callbacks) {
         this.context = context;
@@ -226,16 +253,11 @@ final class PairingViews {
         appTitle.setTypeface(mediumTypeface(), Typeface.BOLD);
         titleCol.addView(appTitle);
 
-        TextView appSub = new TextView(context);
-        appSub.setText("加密直连 · 仅直连无中继");
-        appSub.setTextColor(palette.textSecondary);
-        appSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        titleCol.addView(appSub);
         topBar.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        topActionBtn = buildChipAction("+ 配对", palette.accentSoft, palette.accentPrimary);
-        topActionBtn.setOnClickListener(v -> callbacks.onSelectTab(TAB_PAIR));
-        topBar.addView(topActionBtn, wrapParams());
+        inboxBtn = buildChipAction("收件箱", palette.accentSoft, palette.accentPrimary);
+        inboxBtn.setOnClickListener(v -> callbacks.onInbox());
+        topBar.addView(inboxBtn, wrapParams());
         homeShell.addView(topBar, matchWrapParams());
 
         View topDivider = new View(context);
@@ -292,8 +314,12 @@ final class PairingViews {
         pairContainer.setOrientation(LinearLayout.VERTICAL);
 
         pairFormCard = buildCard();
-        pairFormCard.addView(buildCardTitle("添加可信电脑（VCP2）"));
-        pairFormCard.addView(buildCardSubtitle("仅接受 Mac 的 VCP2 配对邀请。两端核对六位数字并手动确认后保存，默认每次手动接听。"));
+        pairFormCard.addView(buildCardTitle("添加可信电脑"));
+        pairFormCard.addView(buildCardSubtitle("扫码后在两端核对六位数字。配对后默认手动接听。"));
+
+        pairScanBtn = buildPrimaryButton("扫描二维码");
+        pairScanBtn.setOnClickListener(v -> callbacks.onScan());
+        pairFormCard.addView(pairScanBtn, marginTop(matchWrapParams(), dp(12)));
 
         pairFormCard.addView(buildFieldLabel("电脑备注", dp(14)));
         pairNameInput = buildTextInput("例如：我的 Mac", false);
@@ -302,12 +328,12 @@ final class PairingViews {
         pairNameInput.setFilters(new InputFilter[] { new InputFilter.LengthFilter(128) });
         pairFormCard.addView(pairNameInput, marginTop(matchWrapParams(), dp(6)));
 
-        pairFormCard.addView(buildFieldLabel("配对邀请（VCP2）", dp(14)));
-        pairInviteInput = buildTextInput("粘贴或从相册导入 VCP2 邀请", true);
+        pairFormCard.addView(buildFieldLabel("配对邀请", dp(14)));
+        pairInviteInput = buildTextInput("扫码、粘贴或从相册导入", true);
         pairFormCard.addView(pairInviteInput, marginTop(matchWrapParams(), dp(6)));
 
         pairMismatchBox = buildMismatchCallout(
-            "检测到一次性临时邀请（VC1），配对流程不会使用它。",
+            "检测到一次性临时邀请，配对流程不会使用它。",
             "切至临时连接",
             this::movePairInviteToTemp);
         pairFormCard.addView(pairMismatchBox, marginTop(matchWrapParams(), dp(10)));
@@ -415,15 +441,19 @@ final class PairingViews {
         tempContainer.setOrientation(LinearLayout.VERTICAL);
 
         LinearLayout tempCard = buildCard();
-        tempCard.addView(buildCardTitle("临时一次性连接（VC1）"));
-        tempCard.addView(buildCardSubtitle("仅本次手动直连查看 Mac 屏幕，不记住设备，也不会创建本机配对身份。"));
+        tempCard.addView(buildCardTitle("临时连接"));
+        tempCard.addView(buildCardSubtitle("扫描 Mac 的临时二维码。手动接听，仅本次有效，不保存设备。"));
 
-        tempCard.addView(buildFieldLabel("一次性通话邀请（VC1）", dp(14)));
-        tempInviteInput = buildTextInput("粘贴或从相册导入 VC1 邀请", true);
+        tempScanBtn = buildPrimaryButton("扫描二维码");
+        tempScanBtn.setOnClickListener(v -> callbacks.onScan());
+        tempCard.addView(tempScanBtn, marginTop(matchWrapParams(), dp(12)));
+
+        tempCard.addView(buildFieldLabel("一次性通话邀请", dp(14)));
+        tempInviteInput = buildTextInput("扫码、粘贴或从相册导入", true);
         tempCard.addView(tempInviteInput, marginTop(matchWrapParams(), dp(6)));
 
         tempMismatchBox = buildMismatchCallout(
-            "检测到长期配对邀请（VCP2），临时连接不会使用它。",
+            "检测到长期配对邀请，临时连接不会使用它。",
             "切至配对电脑",
             this::moveTempInviteToPair);
         tempCard.addView(tempMismatchBox, marginTop(matchWrapParams(), dp(10)));
@@ -445,6 +475,9 @@ final class PairingViews {
         tempCallBtn.setOnClickListener(v -> callbacks.onStartTempCall(tempInviteInput.getText().toString()));
         tempCard.addView(tempCallBtn, marginTop(matchWrapParams(), dp(14)));
 
+        Button tempVideo = buildTonalButton("画面设置");
+        tempVideo.setOnClickListener(v -> callbacks.onVideo());
+        tempCard.addView(tempVideo, marginTop(matchWrapParams(), dp(8)));
         tempContainer.addView(tempCard, matchWrapParams());
         body.addView(tempContainer, matchWrapParams());
 
@@ -476,9 +509,71 @@ final class PairingViews {
         callStatusText.setEllipsize(TextUtils.TruncateAt.END);
         callTopBar.addView(callStatusText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        callImage = new ImageView(context);
+        callImage = new ImageView(context) {
+            private final ScaleGestureDetector pinch = new ScaleGestureDetector(context,
+                    new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                @Override public boolean onScale(ScaleGestureDetector detector) {
+                    zoom.pinch(detector.getScaleFactor(), detector.getFocusX(), detector.getFocusY());
+                    invalidate();
+                    return true;
+                }
+                @Override public void onScaleEnd(ScaleGestureDetector detector) {
+                    zoom.finishPinch();
+                    invalidate();
+                }
+            });
+            private final GestureDetector gestures = new GestureDetector(context,
+                    new GestureDetector.SimpleOnGestureListener() {
+                @Override public boolean onDown(MotionEvent event) { return true; }
+                @Override public boolean onDoubleTap(MotionEvent event) {
+                    zoom.toggle(event.getX(), event.getY());
+                    invalidate();
+                    return true;
+                }
+                @Override public boolean onScroll(MotionEvent first, MotionEvent event, float dx, float dy) {
+                    if (!pinch.isInProgress() && event.getPointerCount() == 1) {
+                        zoom.drag(-dx, -dy);
+                        invalidate();
+                    }
+                    return true;
+                }
+            });
+            {
+                pinch.setQuickScaleEnabled(false);
+                gestures.setIsLongpressEnabled(false);
+                setClickable(true);
+            }
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                if (getDrawable() == null) return false;
+                pinch.onTouchEvent(event);
+                gestures.onTouchEvent(event);
+                return true;
+            }
+            @Override public boolean performClick() {
+                if (getDrawable() == null) return false;
+                super.performClick();
+                zoom.toggle(getWidth() / 2f, getHeight() / 2f);
+                invalidate();
+                return true;
+            }
+            @Override protected void onDraw(android.graphics.Canvas canvas) {
+                Drawable image = getDrawable();
+                if (image == null) return;
+                zoom.fit(getWidth(), getHeight(), image.getIntrinsicWidth(), image.getIntrinsicHeight());
+                int saved = canvas.save();
+                canvas.translate(zoom.x(), zoom.y());
+                canvas.scale(zoom.scale(), zoom.scale(), getWidth() / 2f, getHeight() / 2f);
+                super.onDraw(canvas);
+                canvas.restoreToCount(saved);
+                if (afterDraw == null || !isShown() || getDrawable() == null
+                        || getWidth() <= 0 || getHeight() <= 0) return;
+                Runnable drawn = afterDraw;
+                afterDraw = null;
+                post(drawn);
+            }
+        };
         callImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        callImage.setContentDescription("Mac 主屏幕");
+        callImage.setContentDescription("Mac 共享画面");
         callImage.setBackgroundColor(palette.bgStageDark);
 
         callDock = new LinearLayout(context);
@@ -486,12 +581,51 @@ final class PairingViews {
         callDock.setPadding(dp(16), dp(14), dp(16), dp(14));
 
         callDockLabel = new TextView(context);
-        callDockLabel.setText("加密直连 · Mac 主屏幕");
+        callDockLabel.setText(SHARING);
         callDockLabel.setTextColor(Color.parseColor("#9CA5B4"));
         callDockLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
 
+        rotateBtn = buildTonalButton("横屏");
+        rotateBtn.setOnClickListener(v -> callbacks.onRotate());
         callHangupBtn = buildDangerSolidButton("挂断");
         callHangupBtn.setOnClickListener(v -> callbacks.onHangupCall());
+        actions = new LinearLayout(context);
+        talkBtn = buildPrimaryButton("按住说话");
+        talkBtn.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (!view.isEnabled()) return false;
+                    callbacks.onTalk(true);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (event.getX() >= 0 && event.getY() >= 0
+                            && event.getX() < view.getWidth() && event.getY() < view.getHeight()) break;
+                    callbacks.onTalk(false);
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_UP: callbacks.onTalk(false); break;
+            }
+            return true;
+        });
+        videoBtn = buildTonalButton("画面");
+        videoBtn.setOnClickListener(v -> callbacks.onVideo());
+        callInbox = buildTonalButton("收件箱");
+        callInbox.setOnClickListener(v -> callbacks.onInbox());
+        boardBtn = buildTonalButton("查看画板");
+        boardBtn.setOnClickListener(v -> callbacks.onBoard());
+        replayBtn = buildTonalButton("重播");
+        replayBtn.setOnClickListener(v -> callbacks.onReplay());
+        stopBtn = buildTonalButton("停止播放");
+        stopBtn.setOnClickListener(v -> callbacks.onStopPrompt());
+        for (Button button : new Button[]{rotateBtn, videoBtn, callInbox, boardBtn, replayBtn, stopBtn}) {
+            button.setBackground(pillRipple(Color.parseColor("#292F3A"), 0, 0));
+            button.setTextColor(Color.parseColor("#E5EBF7"));
+            button.setMinWidth(0);
+            button.setMinimumWidth(0);
+            button.setPadding(dp(12), dp(6), dp(12), dp(6));
+        }
+        tools(false, false, false, false, false, false);
 
         callShell.addView(callTopBar, matchWrapParams());
         callShell.addView(callImage, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -556,25 +690,41 @@ final class PairingViews {
     void applyOrientation(boolean landscape) {
         callShell.removeAllViews();
         callDock.removeAllViews();
+        if (talkBtn.getParent() != null) ((ViewGroup)talkBtn.getParent()).removeView(talkBtn);
+        if (actions.getParent() != null) ((ViewGroup)actions.getParent()).removeView(actions);
+        actions.removeAllViews();
+        rotateBtn.setText(landscape ? "竖屏" : "横屏");
+        if (rotateBtn.getParent() != null) ((ViewGroup)rotateBtn.getParent()).removeView(rotateBtn);
+        actions.setOrientation(landscape ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        for (Button button : new Button[]{videoBtn, boardBtn, replayBtn, stopBtn, callInbox}) {
+            LinearLayout.LayoutParams lp = landscape ? matchWrapParams() : wrapParams();
+            if (landscape) lp.bottomMargin = dp(6); else lp.rightMargin = dp(6);
+            actions.addView(button, lp);
+        }
         if (landscape) {
             callShell.setOrientation(LinearLayout.HORIZONTAL);
             callTopBar.setVisibility(View.GONE);
 
             callDock.setOrientation(LinearLayout.VERTICAL);
             callDock.setGravity(Gravity.CENTER);
-            callDock.setPadding(dp(12), dp(14), dp(12), dp(14));
+            callDock.setPadding(dp(8), dp(8), dp(8), dp(8));
             callDock.setBackground(borderLeft(Color.parseColor("#16191E"), Color.parseColor("#262B34")));
 
             callDockLabel.setGravity(Gravity.CENTER);
-            callDockLabel.setMaxLines(3);
+            callDockLabel.setMaxLines(2);
             callDockLabel.setEllipsize(TextUtils.TruncateAt.END);
             LinearLayout.LayoutParams labelLp = matchWrapParams();
-            labelLp.bottomMargin = dp(14);
+            labelLp.bottomMargin = dp(6);
             callDock.addView(callDockLabel, labelLp);
+            callDock.addView(rotateBtn, matchWrapParams());
+            actions.addView(talkBtn, 0, marginTop(matchWrapParams(), dp(6)));
+            ScrollView list = new ScrollView(context);
+            list.addView(actions);
+            callDock.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
             callDock.addView(callHangupBtn, matchWrapParams());
 
             callShell.addView(callImage, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-            callShell.addView(callDock, new LinearLayout.LayoutParams(dp(136), ViewGroup.LayoutParams.MATCH_PARENT));
+            callShell.addView(callDock, new LinearLayout.LayoutParams(dp(116), ViewGroup.LayoutParams.MATCH_PARENT));
         } else {
             callShell.setOrientation(LinearLayout.VERTICAL);
             callTopBar.setVisibility(View.VISIBLE);
@@ -584,19 +734,39 @@ final class PairingViews {
             callDock.setPadding(dp(16), dp(14), dp(16), dp(14));
             callDock.setBackground(borderTop(Color.parseColor("#16191E"), Color.parseColor("#262B34")));
 
-            callDockLabel.setGravity(Gravity.START);
-            callDockLabel.setMaxLines(2);
-            callDockLabel.setEllipsize(TextUtils.TruncateAt.END);
-            LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            labelLp.rightMargin = dp(12);
-            callDock.addView(callDockLabel, labelLp);
-            callDock.addView(callHangupBtn, new LinearLayout.LayoutParams(dp(116), ViewGroup.LayoutParams.WRAP_CONTENT));
+            callTopBar.addView(rotateBtn, wrapParams());
+            LinearLayout.LayoutParams talk = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            talk.rightMargin = dp(12);
+            callDock.addView(talkBtn, talk);
+            callDock.addView(callHangupBtn, new LinearLayout.LayoutParams(dp(100), ViewGroup.LayoutParams.WRAP_CONTENT));
 
             callShell.addView(callTopBar, matchWrapParams());
             callShell.addView(callImage, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(context);
+            strip.setPadding(dp(12), dp(4), dp(12), 0);
+            strip.addView(actions);
+            callShell.addView(strip, matchWrapParams());
             callShell.addView(callDock, matchWrapParams());
         }
         callImage.requestLayout();
+    }
+
+    void tools(boolean allowed, boolean talking, boolean board, boolean replay, boolean playing, boolean paired) {
+        rotateBtn.setEnabled(!talking);
+        talkBtn.setEnabled(allowed);
+        videoBtn.setEnabled(!talking);
+        talkBtn.setText(talking ? "松开静音" : allowed ? "按住说话" : "麦克风未启用");
+        talkBtn.setAlpha(allowed || talking ? 1f : 0.55f);
+        callInbox.setVisibility(paired ? View.VISIBLE : View.GONE);
+        boardBtn.setVisibility(board ? View.VISIBLE : View.GONE);
+        replayBtn.setVisibility(replay ? View.VISIBLE : View.GONE);
+        stopBtn.setVisibility(playing ? View.VISIBLE : View.GONE);
+    }
+
+    void unread(int count) {
+        String title = count > 0 ? "收件箱 · " + count : "收件箱";
+        inboxBtn.setText(title);
+        callInbox.setText(title);
     }
 
     void requestLayoutAndInsets() {
@@ -613,7 +783,6 @@ final class PairingViews {
         styleTabSegment(tabPairBtn, tab == TAB_PAIR);
         styleTabSegment(tabTempBtn, tab == TAB_TEMP);
 
-        topActionBtn.setVisibility(tab == TAB_PAIR ? View.INVISIBLE : View.VISIBLE);
     }
 
     void setStatus(String message, int tone) {
@@ -691,9 +860,29 @@ final class PairingViews {
         syncFormControls();
     }
 
+    void setPairedCallProblem(String problem) {
+        pairedCallProblem = problem;
+        renderPeers(currentPeers);
+    }
+
+    void repairing(PairingController.Peer peer) {
+        pairStartBtn.setText(peer == null ? "开始配对" : "重新配对 · " + shortFingerprint(peer.id));
+        pairNameInput.setText(peer == null ? DEFAULT_MAC_NAME : peer.name);
+        clearPairInvite();
+    }
+
+    void availability(PairingController.Peer peer, String label) {
+        TextView note = presence.get(peer);
+        if (note == null) return;
+        labels.put(peer, label);
+        note.setText(label);
+    }
+
     void renderPairingState(PairingController.State state) {
         if (state == null) return;
         pairingBusy = state.busy;
+        revoked = state.revoked;
+        labels.clear();
         currentPeers = state.peers != null ? state.peers : Collections.<PairingController.Peer>emptyList();
 
         String homeLabel = currentPeers.isEmpty() ? "我的电脑" : "我的电脑 (" + currentPeers.size() + ")";
@@ -742,12 +931,14 @@ final class PairingViews {
 
     void setCallMode(boolean active, String callStatus) {
         inCall = active;
+        if (!active) tools(false, false, false, false, false, false);
+        zoom.reset();
         homeShell.setVisibility(active ? View.GONE : View.VISIBLE);
         callShell.setVisibility(active ? View.VISIBLE : View.GONE);
         if (active) {
             updateCallStatus(callStatus);
         } else {
-            callImage.setImageDrawable(null);
+            clearCallFrame();
         }
         syncFormControls();
     }
@@ -758,12 +949,60 @@ final class PairingViews {
         callDockLabel.setText(safe);
     }
 
-    void setCallFrame(Bitmap frame) {
+    void clearCallFrame() {
+        afterDraw = null;
+        callImage.setKeepScreenOn(false);
+        callImage.setImageDrawable(null);
+    }
+
+    void setCallFrame(Bitmap frame, Runnable drawn) {
+        afterDraw = drawn;
+        if (inCall && !callImage.getKeepScreenOn()) callImage.setKeepScreenOn(true);
         callImage.setImageBitmap(frame);
     }
 
     private void renderPeers(List<PairingController.Peer> peers) {
         homeContainer.removeAllViews();
+        presence.clear();
+        renderTrusted(peers);
+        if (!peers.isEmpty() && PairedCalls.available(context) && pairedCallProblem == null) {
+            Button refresh = buildTonalButton("刷新在线状态");
+            refresh.setOnClickListener(v -> callbacks.onRefresh());
+            homeContainer.addView(refresh, marginTop(matchWrapParams(), dp(12)));
+        }
+        for (PairingController.Peer old : revoked) {
+            LinearLayout card = buildCard();
+            card.addView(buildCardTitle(old.name));
+            card.addView(buildCardSubtitle("已撤销 · " + shortFingerprint(old.id)));
+            Button repair = buildTonalButton("重新配对");
+            repair.setOnClickListener(v -> callbacks.onRepair(old, true));
+            card.addView(repair, marginTop(matchWrapParams(), dp(10)));
+            Button forget = buildDangerOutlineButton("忘记");
+            forget.setOnClickListener(v -> callbacks.onRequestForget(old));
+            card.addView(forget, marginTop(matchWrapParams(), dp(10)));
+            homeContainer.addView(card, marginTop(matchWrapParams(), dp(12)));
+        }
+        if (!peers.isEmpty() || !revoked.isEmpty()) {
+            Button forgetAll = buildDangerOutlineButton("忘记全部电脑");
+            forgetAll.setOnClickListener(v -> callbacks.onRequestForget(null));
+            homeContainer.addView(forgetAll, marginTop(matchWrapParams(), dp(12)));
+        }
+        Button video = buildTonalButton("画面设置");
+        video.setOnClickListener(v -> callbacks.onVideo());
+        LinearLayout settings = new LinearLayout(context);
+        settings.addView(video, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button diagnostics = buildTonalButton("连接记录");
+        diagnostics.setOnClickListener(v -> callbacks.onDiagnostics());
+        LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        right.leftMargin = dp(8);
+        settings.addView(diagnostics, right);
+        homeContainer.addView(settings, marginTop(matchWrapParams(), dp(12)));
+        Button audition = buildTonalButton("语音试听");
+        audition.setOnClickListener(v -> callbacks.onVoiceDemo());
+        homeContainer.addView(audition, marginTop(matchWrapParams(), dp(8)));
+    }
+
+    private void renderTrusted(List<PairingController.Peer> peers) {
 
         if (peers.isEmpty()) {
             LinearLayout emptyCard = buildCard();
@@ -774,14 +1013,14 @@ final class PairingViews {
             emptyCard.addView(title, marginTop(matchWrapParams(), dp(12)));
 
             TextView desc = buildCardSubtitle(
-                "在 Mac 端发起添加可信手机后，通过相册二维码或粘贴 VCP2 邀请完成双向六位码核对。配对完成后默认每次手动接听。");
+                "在 Mac 上选择「添加可信手机」，扫码核对配对码。只用一次可选临时连接。");
             emptyCard.addView(desc, marginTop(matchWrapParams(), dp(6)));
 
-            Button goPair = buildPrimaryButton("配对我的电脑（VCP2）");
+            Button goPair = buildPrimaryButton("配对我的电脑");
             goPair.setOnClickListener(v -> callbacks.onSelectTab(TAB_PAIR));
             emptyCard.addView(goPair, marginTop(matchWrapParams(), dp(18)));
 
-            Button goTemp = buildTonalButton("临时一次性连接（VC1）");
+            Button goTemp = buildTonalButton("临时连接");
             goTemp.setOnClickListener(v -> callbacks.onSelectTab(TAB_TEMP));
             emptyCard.addView(goTemp, marginTop(matchWrapParams(), dp(10)));
 
@@ -810,22 +1049,6 @@ final class PairingViews {
             }
         }
 
-        // Honest Batch 1 footer card for adding another Mac or using VC1 temporary call
-        LinearLayout quickCard = new LinearLayout(context);
-        quickCard.setOrientation(LinearLayout.HORIZONTAL);
-        quickCard.setPadding(dp(4), dp(14), dp(4), dp(0));
-
-        Button addBtn = buildTonalButton("配对另一台电脑");
-        addBtn.setOnClickListener(v -> callbacks.onSelectTab(TAB_PAIR));
-        Button tempBtn = buildTonalButton("临时连接（VC1）");
-        tempBtn.setOnClickListener(v -> callbacks.onSelectTab(TAB_TEMP));
-
-        LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lLp.rightMargin = dp(8);
-        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        quickCard.addView(addBtn, lLp);
-        quickCard.addView(tempBtn, rLp);
-        homeContainer.addView(quickCard, matchWrapParams());
     }
 
     private LinearLayout buildPeerCard(final PairingController.Peer peer, boolean hero) {
@@ -855,9 +1078,16 @@ final class PairingViews {
         nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, hero ? 22 : 18);
         nameView.setTypeface(mediumTypeface(), Typeface.BOLD);
         card.addView(nameView, marginTop(matchWrapParams(), dp(12)));
+        String latest = peer.lastSuccessAtMs == 0 ? "尚无成功连接"
+            : "上次成功 " + java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
+                java.text.DateFormat.SHORT).format(new java.util.Date(peer.lastSuccessAtMs));
+        card.addView(buildCardSubtitle(latest + " · 接听权限由 Mac 管理"), marginTop(matchWrapParams(), dp(6)));
 
         TextView note = new TextView(context);
-        note.setText("已完成本机可信登记；在线重拨尚未接入，当前仅保存配对关系，如需立即查看屏幕请使用临时连接。");
+        String problem = PairedCalls.available(context) ? pairedCallProblem
+            : "此版本未包含 WebRTC，仍可使用临时连接";
+        note.setText(problem == null ? labels.getOrDefault(peer, "等待查询在线状态") : problem);
+        presence.put(peer, note);
         note.setTextColor(palette.textSecondary);
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         note.setLineSpacing(dp(2), 1.0f);
@@ -867,25 +1097,26 @@ final class PairingViews {
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.CENTER_VERTICAL);
 
-        if (hero) {
-            Button tempShortcut = buildPrimaryButton("临时连接（VC1）");
-            tempShortcut.setOnClickListener(v -> callbacks.onSelectTab(TAB_TEMP));
-            LinearLayout.LayoutParams mainLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            mainLp.rightMargin = dp(10);
-            actions.addView(tempShortcut, mainLp);
-
-            Button forgetBtn = buildDangerOutlineButton("忘记");
-            forgetBtn.setOnClickListener(v -> callbacks.onRequestForget(peer));
-            actions.addView(forgetBtn, new LinearLayout.LayoutParams(dp(92), ViewGroup.LayoutParams.WRAP_CONTENT));
-        } else {
-            View push = new View(context);
-            actions.addView(push, new LinearLayout.LayoutParams(0, 1, 1f));
-            Button forgetBtn = buildDangerOutlineButton("忘记这台电脑");
-            forgetBtn.setOnClickListener(v -> callbacks.onRequestForget(peer));
-            actions.addView(forgetBtn, wrapParams());
-        }
+        Button callBtn = buildPrimaryButton("呼叫 Mac");
+        callBtn.setContentDescription("呼叫 " + peer.name + " " + shortFingerprint(peer.id));
+        callBtn.setEnabled(problem == null && !pairingBusy);
+        callBtn.setOnClickListener(v -> callbacks.onCall(peer));
+        LinearLayout.LayoutParams mainLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        mainLp.rightMargin = dp(10);
+        actions.addView(callBtn, mainLp);
+        Button forgetBtn = buildDangerOutlineButton("忘记");
+        forgetBtn.setOnClickListener(v -> callbacks.onRequestForget(peer));
+        actions.addView(forgetBtn, new LinearLayout.LayoutParams(dp(92), ViewGroup.LayoutParams.WRAP_CONTENT));
 
         card.addView(actions, marginTop(matchWrapParams(), dp(16)));
+        LinearLayout manage = new LinearLayout(context);
+        Button rename = buildTonalButton("改名");
+        rename.setOnClickListener(v -> callbacks.onRename(peer));
+        Button repair = buildTonalButton("重新配对");
+        repair.setOnClickListener(v -> callbacks.onRepair(peer, false));
+        manage.addView(rename, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        manage.addView(repair, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(manage, marginTop(matchWrapParams(), dp(10)));
         return card;
     }
 
@@ -914,6 +1145,8 @@ final class PairingViews {
         tempMismatchBox.setVisibility(tempHasVcp2 ? View.VISIBLE : View.GONE);
 
         boolean canInteract = !inCall && !decoding && !pairingBusy;
+        pairScanBtn.setEnabled(canInteract);
+        tempScanBtn.setEnabled(canInteract);
         pairPickBtn.setEnabled(canInteract);
         pairPasteBtn.setEnabled(canInteract);
         pairStartBtn.setEnabled(canInteract && !pairText.isEmpty() && !pairHasVc1);
@@ -1141,7 +1374,11 @@ final class PairingViews {
         return clean;
     }
 
-    private static String shortFingerprint(String id) {
+    static String peerLabel(PairingController.Peer peer) {
+        return shortFingerprint(peer.id) + " · " + peer.name;
+    }
+
+    static String shortFingerprint(String id) {
         if (id == null || id.length() < 8) return "";
         return "ID " + id.substring(0, 4) + "·" + id.substring(id.length() - 4);
     }

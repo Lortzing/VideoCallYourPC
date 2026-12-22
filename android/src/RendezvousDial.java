@@ -18,21 +18,24 @@ final class RendezvousDial {
     private enum State { NEW, WAITING, OFFER, ANSWER, CONNECTED }
     private volatile State state = State.NEW;
     private long last;
+    private long acceptedGeneration;
+    private boolean displayed;
 
     RendezvousDial(RendezvousClient.Endpoint endpoint, String route, DeviceKey key,
                    TrustedPeers peers, Presence.Target target, Presence.Clock clock) {
         this.key = key;
         this.peers = peers;
         this.target = target;
+        this.acceptedGeneration = target.generation();
         this.clock = clock;
         client = new RendezvousClient(endpoint, route, RendezvousClient.presenceSigner(key, peers, target, clock), clock);
     }
 
-    private void trust() throws IOException {
+    private synchronized void trust() throws IOException {
         try {
             Presence.Target live = Presence.target(key, target.localPublicKey(), peers,
                 target.fingerprintHex(), target.publicKey(), target.pairedAtMs());
-            if (live.generation() != target.generation()) throw new IOException("pairing changed");
+            if (live.generation() != acceptedGeneration) throw new IOException("pairing changed");
         } catch (PresenceException error) { throw new IOException("pairing unavailable"); }
     }
 
@@ -115,8 +118,23 @@ final class RendezvousDial {
         try { check(); return true; } catch (IOException error) { return false; }
     }
 
+    // Only the reader may call this after a visible frame and a successful ACK. Updating a
+    // separate store would invalidate this call's pinned generation at the very next check.
+    synchronized void firstDisplayedAck() throws IOException {
+        if (displayed) return;
+        if (state != State.CONNECTED) throw new IOException("not connected");
+        check();
+        try {
+            TrustedPeers.Peer saved = peers.recordSuccess(DeviceKeyPublic.parse(target.publicKey()), last);
+            if (saved.pairedAtMs() != target.pairedAtMs()) throw new IOException("pairing changed");
+            acceptedGeneration = peers.generation();
+            displayed = true;
+        } catch (TrustedPeersException error) { throw new IOException("pairing unavailable"); }
+    }
+
     void cancel() { cancelled.set(true); }
     boolean cancelled() { return cancelled.get(); }
+    long pairedAtMs() { return target.pairedAtMs(); }
 
     // Cancel locally before touching the network. After negotiation expiry the
     // slot is already gone; the owner still closes the peer independently.

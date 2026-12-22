@@ -196,6 +196,7 @@ public class InvitationQRTest {
         try {
             String got = InvitationQR.extract(image.pixels, image.width, image.height);
             if (!expected.equals(got)) throw new AssertionError(label);
+            if (!expected.equals(camera(image))) throw new AssertionError("camera frame");
         } catch (java.io.IOException ex) {
             if (ex.getMessage() != null) throw new AssertionError("leak");
             throw new AssertionError(label);
@@ -230,7 +231,18 @@ public class InvitationQRTest {
         throw new AssertionError(label);
     }
 
+    private static String camera(Image image) throws java.io.IOException {
+        int stride = image.width + 8;
+        java.nio.ByteBuffer plane = java.nio.ByteBuffer.allocate(3 + stride * image.height);
+        for (int y = 0; y < image.height; y++)
+            for (int x = 0; x < image.width; x++)
+                plane.put(3 + y * stride + x, (byte)image.pixels[y * image.width + x]);
+        plane.position(3);
+        return InvitationQR.camera(plane, image.width, image.height, stride);
+    }
+
     private static void rejectImage(String label, Image image) {
+        expectThrow("camera rejects invalid QR", () -> camera(image));
         try {
             InvitationQR.extract(image.pixels, image.width, image.height);
         } catch (java.io.IOException ex) {

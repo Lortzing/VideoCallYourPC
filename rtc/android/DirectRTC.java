@@ -30,23 +30,18 @@ final class DirectRTC {
 
     // Local configuration only. Accept a DNS name, never a URL or credentials.
     static PeerConnection.RTCConfiguration configuration(String stunHost, int port) {
-        if (stunHost == null && port == 0)
+        SignalConfig.Stun stun = new SignalConfig.Stun(stunHost, port);
+        if (stun.host == null)
             return new PeerConnection.RTCConfiguration(Collections.emptyList());
-        if (stunHost == null || stunHost.length() > 253 || port < 1 || port > 65535)
-            throw new IllegalArgumentException("invalid STUN endpoint");
-        String[] labels = stunHost.split("[.]", -1);
-        if (labels.length < 2 || !labels[labels.length - 1].matches("[A-Za-z]{2,63}"))
-            throw new IllegalArgumentException("invalid STUN host");
-        for (String label : labels)
-            if (!label.matches("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"))
-                throw new IllegalArgumentException("invalid STUN host");
-        PeerConnection.IceServer server = PeerConnection.IceServer.builder("stun:" + stunHost + ":" + port)
+        PeerConnection.IceServer server = PeerConnection.IceServer.builder("stun:" + stun.host + ":" + stun.port)
             .createIceServer();
         return new PeerConnection.RTCConfiguration(Collections.singletonList(server));
     }
 
     private ICENegotiation.Side offerSide;
     private String local, remote;
+    private String verifiedTypes;
+    synchronized String verifiedTypes() { return verifiedTypes; }
     private long revision;
 
     synchronized void description(ICENegotiation.Side side, SessionDescription sdp) {
@@ -89,6 +84,7 @@ final class DirectRTC {
     private void invalidate() {
         revision++;
         local = remote = null;
+        verifiedTypes = null;
     }
 
     synchronized void close() {
@@ -171,6 +167,7 @@ final class DirectRTC {
                     if (connected && local != null && remote != null && gate.verifiedDirect()) {
                         ok = fresh && matches(report);
                         if (!ok) close();
+                        else verifiedTypes = DirectICE.sdkCandidate(local) + "/" + DirectICE.sdkCandidate(remote);
                     }
                 }
             }

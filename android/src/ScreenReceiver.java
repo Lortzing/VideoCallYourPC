@@ -84,10 +84,12 @@ public final class ScreenReceiver {
     }
 
     /** 宿主确认整帧已成功显示后调用，返回 0x12 + uint32be 帧号。没有待确认的帧时终止。 */
-    public synchronized byte[] displayed() throws IOException {
+    public byte[] displayed() throws IOException { return receipt(TYPE_ACK); }
+    public byte[] backgroundReceipt(boolean resume) throws IOException { return receipt(resume ? 0x14 : 0x13); }
+    private synchronized byte[] receipt(int kind) throws IOException {
         if (state == State.AWAITING_ACK) {
             byte[] ack = new byte[ACK_BYTES];
-            ack[0] = (byte) TYPE_ACK;
+            ack[0] = (byte) kind;
             putUint32(ack, 1, pendingFrame);
             pendingFrame = 0;
             state = State.READY;

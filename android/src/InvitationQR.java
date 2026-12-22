@@ -7,6 +7,7 @@ import com.google.zxing.ReaderException;
 import com.google.zxing.Result;
 import com.google.zxing.ResultPoint;
 import com.google.zxing.RGBLuminanceSource;
+import com.google.zxing.PlanarYUVLuminanceSource;
 import com.google.zxing.common.GlobalHistogramBinarizer;
 import com.google.zxing.common.HybridBinarizer;
 import com.google.zxing.multi.qrcode.QRCodeMultiReader;
@@ -121,9 +122,27 @@ final class InvitationQR {
     static String extract(int[] pixels, int width, int height) throws IOException {
         if (pixels == null || width < 1 || height < 1 || Math.max(width, height) > DECODE_EDGE) throw new IOException();
         if ((long) width * (long) height != pixels.length) throw new IOException();
+        return extract(new RGBLuminanceSource(width, height, pixels));
+    }
+
+    static String camera(java.nio.ByteBuffer luma, int width, int height, int stride) throws IOException {
+        if (luma == null || width < 1 || height < 1 || stride < width || Math.max(width, height) > DECODE_EDGE
+                || (long)(height - 1) * stride + width > luma.remaining()) throw new IOException();
+        byte[] pixels = new byte[width * height];
+        try {
+            int start = luma.position();
+            for (int y = 0; y < height; y++) {
+                luma.position(start + y * stride);
+                luma.get(pixels, y * width, width);
+            }
+            return extract(new PlanarYUVLuminanceSource(pixels, width, height, 0, 0, width, height, false));
+        } finally { java.util.Arrays.fill(pixels, (byte)0); }
+    }
+
+    private static String extract(com.google.zxing.LuminanceSource source) throws IOException {
         List<Result> found = new ArrayList<Result>();
-        collect(found, new HybridBinarizer(new RGBLuminanceSource(width, height, pixels)));
-        collect(found, new GlobalHistogramBinarizer(new RGBLuminanceSource(width, height, pixels)));
+        collect(found, new HybridBinarizer(source));
+        collect(found, new GlobalHistogramBinarizer(source));
         List<Result> codes = distinct(found);
         if (codes.size() != 1 || codes.get(0).getText() == null) throw new IOException();
         String text = codes.get(0).getText();

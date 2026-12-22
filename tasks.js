@@ -6,9 +6,9 @@ import {taskPlan,schedules} from './cron.js'
 const run=promisify(execFile)
 
 // Read only this checkout. No user text is ever used as a command or path.
-export async function projectSnapshot(){
+export async function projectSnapshot(cwd){
  const git=async args=>(await run('git',['--no-optional-locks','-c','core.fsmonitor=false',...args],
-  {timeout:7000,maxBuffer:512*1024})).stdout
+  {cwd,timeout:7000,maxBuffer:512*1024})).stdout
  const head=await git(['rev-parse','--verify','HEAD'])
  const status=await git(['status','--porcelain=v1','-z','--no-renames','--untracked-files=all','--ignore-submodules=all'])
  const paths=status.split('\0').filter(Boolean)
@@ -16,7 +16,7 @@ export async function projectSnapshot(){
  // Also detect repeated edits of already-dirty files.
  if(paths.length>3000)throw Error('过多文件')
  for(const entry of paths){
-  const meta=await lstat(entry.slice(3)).catch(()=>null)
+  const meta=await lstat((cwd?cwd+'/':'')+entry.slice(3)).catch(()=>null)
   if(meta)hash.update(meta.mtimeMs+':'+meta.size+';')
  }
  return {key:hash.digest('hex'),text:'版本 '+head.trim().slice(0,8)+' · '+paths.length+' 个变更文件'}
@@ -44,9 +44,15 @@ async function prepareReturn(){
 }
 const phases=new Map(Object.entries({input:'读取指令',process:'查找进程',identity:'核对应用',pid:'核对进程',
  session:'读取会话菜单',window:'查找窗口',controls:'读取控件',editor:'定位输入框',read:'检查草稿',
- activate:'将 Skydive 切到前台',focus:'聚焦输入框',
+ activate:'将 Skydive 切到前台',focus:'聚焦输入框',archive:'整理上轮草稿',
  write:'写入文字',verify:'核对草稿',click:'点击发送',receipt:'确认发送'}))
+const draftReasons=new Map(Object.entries({
+ draftProcess:'进程发生变化',draftVoice:'语音状态变化',draftBusy:'会话正在生成',
+ draftWindow:'无法确认唯一窗口',draftEditor:'输入框未就绪',draftAmbiguous:'输入框或发送按钮不唯一',
+ returnSetup:'无法创建定向回车事件'
+}))
 function failure(stage,probe=false){
+ if(draftReasons.has(stage))return '已写入，'+draftReasons.get(stage)+'，未发送，请检查 Skydive 草稿'
  const match=typeof stage==='string'&&/^error:([a-z]+):(-?\d{1,10})$/.exec(stage)
  if(match&&phases.has(match[1])){
   const [,phase,code]=match
@@ -60,6 +66,7 @@ function failure(stage,probe=false){
  if(stage==='notRunning')return '未找到 Skydive 进程'+(probe?'':'，未提交')
  if(stage==='noWindow')return '未找到 Skydive Launcher 窗口'+(probe?'':'，未提交')
  if(stage==='busy')return '语音、输入框或会话正忙'+(probe?'':'，未提交')
+ if(waitReasons.has(stage))return waitReasons.get(stage)+(probe?'':'，未提交')
  if(stage==='unavailable')return '未找到可用的 Skydive 输入框'+(probe?'，请打开输入窗口':'，未提交')
  if(stage==='ambiguous')return 'Skydive 控件不唯一'+(probe?'':'，未提交')
  if(stage==='helper')return '无法准备定向回车工具，未提交'
@@ -68,6 +75,8 @@ function failure(stage,probe=false){
  if(stage==='lostFocus')return 'Skydive 焦点已改变，未发送，请检查草稿'
  if(stage==='returnDenied')return '无法向 Skydive 发送回车，请核对辅助功能权限和草稿'
  if(stage==='returnUnknown')return '已向 Skydive 发送回车，提交状态不明，请检查草稿，不自动重发'
+ if(stage==='returnDraft')return '已发送回车，原文仍在输入框，未确认提交，不自动重发'
+ if(stage==='returnChanged')return '已发送回车，输入框内容发生变化，未确认提交，不自动重发'
  if(stage==='noButton')return '没有找到发送按钮，未点击发送，请检查 Skydive 草稿'
  if(stage==='disabledButton')return '发送按钮不可用，未点击发送，请检查 Skydive 草稿'
  if(stage==='mismatch')return '输入文字与提示词不一致，未点击发送，请检查 Skydive 草稿'
@@ -75,19 +84,37 @@ function failure(stage,probe=false){
  const detail=stage==='timeout'?'检查超时':stage==='script'?'脚本运行失败':''
  return probe?detail||'未能检查输入框':(detail?detail+' · ':'')+'提交状态不明，请检查 Skydive，不自动重发'
 }
+const waitReasons=new Map(Object.entries({
+ voiceBusy:'语音正在使用或会话菜单未就绪',generating:'Skydive 正在生成回复',
+ editorDisabled:'输入框暂不可用',occupiedDraft:'输入框已有草稿，已保留',processChanged:'Skydive 进程已变化'
+}))
+const beforeWriteWait=stage=>waitReasons.get(stage)||
+ (stage==='noWindow'||stage==='notRunning'?failure(stage,true):undefined)
+export function skydiveInput(invoke=runInput){
+ return {
+  check:previous=>invoke('/usr/bin/osascript',previous?['task.applescript','compare']:['task.applescript'],previous||'',5000),
+  archive:(previous,pid)=>invoke('/usr/bin/osascript',['task.applescript','archive',pid],previous,8000)
+ }
+}
 export async function inspectSkydive(){
- const stage=await runInput('/usr/bin/osascript',['task.applescript'],'',5000)
+ const stage=await skydiveInput().check()
  return stage==='ready'?'可见唯一空输入框，未输入或发送文字':failure(stage,true)
 }
-export function createSkydiveDispatcher(prepare=prepareReturn,invoke=runInput){
- return async prompt=>{
+export function createSkydiveDispatcher(prepare=prepareReturn,invoke=runInput,helper=returnHelper){
+ return async (prompt,pinnedPID)=>{
   const fail=stage=>{throw Object.assign(Error('未确认发送'),{stage})}
   if(typeof prompt!=='string'||!prompt.trim()||prompt.includes('\0'))fail('invalidInput')
   try{await prepare()}catch{fail('helper')}
-  let stage=await invoke('/usr/bin/osascript',['task.applescript','submit'],prompt,15000)
+  const args=['task.applescript','submit']
+  if(pinnedPID!==undefined){
+   if(typeof pinnedPID!=='string'||!/^[1-9]\d{0,8}$/.test(pinnedPID))fail('invalidInput')
+   args.push(pinnedPID)
+  }
+  let stage=await invoke('/usr/bin/osascript',args,prompt,15000)
   // A missing button is the only handoff. Never retry a click or uncertain receipt.
   const target=/^return:([1-9]\d{0,8})$/.exec(stage)
-  if(target)stage=await invoke(returnHelper,[target[1]],prompt,6000)
+  if(target&&pinnedPID&&pinnedPID!==target[1])fail('lostFocus')
+  if(target)stage=await invoke(helper,[target[1]],prompt,8000)
   if(stage!=='sent')fail(stage)
   return target?'return':'button'
  }
@@ -100,7 +127,8 @@ const clean=(v,max)=>{
 }
 const minute=60000
 const grace=60*minute
-export function createTasks({db,save,notify,device,snapshot=projectSnapshot,dispatch,now=Date.now,isBusy=()=>false}){
+export function createTasks({db,save,notify,device,snapshot=projectSnapshot,dispatch,input,now=Date.now,isBusy=()=>false,
+                             receiptTargets=false,isSuspended=()=>false}){
  let running
  const tasks=db.tasks
  const find=id=>tasks.find(t=>t.id===id)
@@ -122,7 +150,7 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
   t.last=text
   t.history=[{at:now(),text},...t.history].slice(0,12)
   t.status='已完成本次检查'
-  if(changed&&t.target)notify(t.target,t.name+' · '+text)
+  if(changed&&t.target)notify(t.target,t.name+' · '+text,t.id)
  }
  function pause(t,reason){
   t.enabled=false;t.status=reason;delete t.pending
@@ -142,7 +170,7 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
    if(!dispatch)throw Error('请先在 Mac 的 Chrome 任务中心启用本次文字调度')
    if(occupied(t))throw Error('请先暂停其他 Skydive 任务')
    if(schedules.includes(t.schedule)&&confirmed!==true)throw Error('请确认恢复该任务')
-   return commit(t,{status:'等待提交',enabled:true,next:after(t),unread:false})
+   return commit(t,{status:'等待提交',enabled:true,next:after(t),retryAt:null,unread:false})
   }
   if(action==='result'&&t.enabled&&t.pending&&round===t.submitted&&now()<t.pending&&(!t.target||device(t.target))){
    const feedback=clean(result,309)
@@ -152,9 +180,11 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
    const status=first?'已建立基线':changed?'结果有变化':'结果无变化'
    const done=t.submitted>=t.limit
    commit(t,{last:value,pending:null,enabled:!done,closed:done,unread:changed||t.unread,
+    ...(receiptTargets&&changed&&t.target?{noticeRound:round}:{}),
     next:done?t.next:after(t),status:status+(done?' · 已结束':''),
     history:history(t,'第 '+round+' 次 · '+status+' · '+value)})
-   if(changed&&t.target)notify(t.target,t.name+' · '+value)
+   // Native receipts are enqueued in the same transaction as this commit.
+   if(changed&&t.target&&!receiptTargets)notify(t.target,t.name+' · '+value,t.id)
    return
   }
   throw Error('请核对本轮结果、调度开关、任务状态或设备')
@@ -163,7 +193,7 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
   if(action==='create'){
    if(tasks.length>=30)throw Error('最多保存 30 项任务，请先清理旧记录')
    if(schedules.includes(schedule)){
-    if(mode!=='skydive'||target||hours!=null||typeof activate!=='boolean'||confirmed!==true)
+    if(mode!=='skydive'||target&&(!receiptTargets||!device(target))||hours!=null||typeof activate!=='boolean'||confirmed!==true)
      throw Error('请确认计划与 Skydive 提示词')
     if(!Number.isInteger(limit)||limit<1||limit>100)throw Error('循环次数需为 1 至 100 的整数')
     if(schedule==='timed'&&limit!==1)throw Error('定时任务只执行一次')
@@ -174,7 +204,7 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
     if(prompt.includes('\0'))throw Error('提示词包含非法字符')
     const created=now(),{next,...fields}=taskPlan({schedule,cron,at,minutes},created)
     tasks.push({id:randomUUID(),mode,schedule,limit,submitted:0,name:name?.trim()||'',prompt,...fields,
-     created,next:activate?next:null,target:null,status:activate?'等待提交':'已暂停',enabled:activate,unread:false,history:[]})
+     created,next:activate?next:null,target:target||null,status:activate?'等待提交':'已暂停',enabled:activate,unread:false,history:[]})
     persist(()=>tasks.pop())
     return
    }
@@ -216,7 +246,7 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
    }
    if(t.mode==='skydive'&&t.limit)return promptChange(t,action,result,round,confirmed)
    if(t.schedule==='once'){
-    if(action==='cancel'&&t.enabled)return commit(t,{enabled:false,status:'已取消'})
+    if(action==='cancel'&&t.enabled)return commit(t,{enabled:false,closed:true,status:'已取消'})
     if(action==='read'&&t.unread)return commit(t,{unread:false})
     throw Error('单次任务不能提前执行或重新启用')
    }
@@ -235,9 +265,53 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
   save()
  }
  function stopPrompt(t,status){
-  commit(t,{enabled:false,closed:true,unread:true,sending:false,pending:null,status,history:history(t,status)})
+  commit(t,{enabled:false,closed:true,unread:true,sending:false,pending:null,retryAt:null,status,history:history(t,status)})
  }
- async function submitPrompt(t){
+ // Only the latest local failure with a retained original is eligible. Imported
+ // records, monitor prompts and interrupted attempts cannot establish ownership.
+ function previousDraft(t){
+  if(t.imported||t.submitted||!schedules.includes(t.schedule))return
+  const prior=tasks.filter(x=>x!==t&&x.mode==='skydive'&&!x.imported&&x.history?.length)
+   .sort((a,b)=>b.history[0].at-a.history[0].at)
+  const last=prior[0],entry=last?.history[0]
+  if(!last||!last.closed||last.enabled||last.revoked||last.sending||last.archiveUsed||
+     !schedules.includes(last.schedule)||last.prompt===t.prompt||!last.prompt?.trim()||
+     !Number.isSafeInteger(entry.at)||entry.at>=t.created||entry.at<=now()-24*60*minute||
+     prior[1]?.history[0].at===entry.at||entry.text!==last.status)return
+  if(['returnUnknown','returnDraft','returnDenied','disabledButton','draft',...draftReasons.keys()].some(stage=>last.status===failure(stage)))return last
+ }
+ function defer(t,reason){
+  // Keep the original deadline. A busy editor must not extend the grace period.
+  commit(t,{sending:false,retryAt:Math.min(now()+15000,t.next+grace),
+   status:reason+' · 等待空闲后自动提交'})
+ }
+ async function inputReady(t){
+  const prior=previousDraft(t)
+  let stage=await input.check(prior?.prompt)
+  const match=/^matched:([1-9]\d{0,8})$/.exec(stage)
+  if(prior&&(stage==='occupiedDraft'||stage==='ready'))commit(prior,{archiveUsed:true})
+  if(match&&prior){
+   if(now()>=t.next+grace||!t.enabled||!dispatch||isBusy()||isSuspended(t)||t.target&&!device(t.target))return false
+   // Consume the one-use guard durably BEFORE touching the editor. Nothing
+   // from the old task goes through dispatch, even if the process crashes.
+   commit(prior,{archiveUsed:true})
+   const result=await input.archive(prior.prompt,match[1])
+   if(result==='archived'){
+    commit(prior,{history:history(prior,'已从输入框移出上轮草稿，原文保留在本任务，未重发')})
+    return {pid:match[1]}
+   }
+   // No archive write was attempted in these transient states.
+   if(['voiceBusy','generating','editorDisabled','noWindow','notRunning'].includes(result))
+    commit(prior,{archiveUsed:false})
+   stage=result==='ready'?'occupiedDraft':result
+  }
+  if(stage==='ready')return {}
+  if(beforeWriteWait(stage)){
+   defer(t,beforeWriteWait(stage))
+  }else stopPrompt(t,failure(stage,true)+' · 未提交')
+  return false
+ }
+ async function submitPrompt(t,pinnedPID){
   const monitor=t.schedule==='monitor'
   const round=t.submitted+1
   const marker=monitor?randomUUID().slice(0,8):undefined
@@ -245,11 +319,13 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
    ' 的卡片填写「'+marker+' 结果正文」（码后加一个半角空格，正文最多 300 字），点击「提交结果」。找不到对应卡片就停止。无变化时保持正文相同，不附时间或轮次。':t.prompt
   // A crash or lost response after this write leaves an uncertain attempt.
   // Never replay it, even if the process restarts before saving the receipt.
-  commit(t,{sending:true,status:'正在提交第 '+round+' 次'})
+  commit(t,{sending:true,retryAt:null,status:'正在提交第 '+round+' 次'})
   let route
   try{
-   route=await dispatch(prompt)
+   route=await dispatch(prompt,pinnedPID)
   }catch(error){
+   // Only explicit pre-write responses from the script can return to waiting.
+   if(input&&beforeWriteWait(error?.stage))return defer(t,beforeWriteWait(error.stage))
    stopPrompt(t,failure(error?.stage))
    return
   }
@@ -261,20 +337,21 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
   const via=route==='return'?'（定向回车）':route==='button'?'（发送按钮）':''
   const status=monitor?'等待第 '+round+' 次结果':'第 '+round+' 次已提交'+via+' · 执行结果未确认'
   commit(t,{submitted:round,marker,sending:false,enabled:!done,closed:done,
+   ...(receiptTargets&&!monitor&&t.target?{noticeRound:round}:{}),
    next:done||monitor?t.next:after(t),pending:monitor?now()+Math.max(10,t.minutes)*minute:null,
    status,history:monitor?t.history:history(t,status)})
  }
  async function fireOnce(t){
   // No outgoing effects. The result and terminal state share one desk.json write.
   const at=now()
-  const result=(status,text)=>({status,history:[{at,text}],enabled:false,unread:true})
+  const result=(status,text)=>({status,history:[{at,text}],enabled:false,closed:true,unread:true})
   if(at>=t.expires){
    return result('已错过 · 未执行','达到 1 小时补跑上限，未执行')
   }
   try{
    let text
    if(t.mode==='reminder')text=t.prompt
-   else if(t.mode==='project')text=(await snapshot()).text
+   else if(t.mode==='project')text=(await snapshot(receiptTargets?t.project:undefined)).text
    else throw Error()
    return result(at-t.next>=minute?'已补触发':'已触发',text)
   }catch{
@@ -284,7 +361,7 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
  async function tick(){
   if(running)return
   for(const t of [...tasks].sort((a,b)=>a.next-b.next)){
-   if(!tasks.includes(t)||!t.enabled)continue
+   if(!tasks.includes(t)||!t.enabled||isSuspended(t))continue
    if(t.mode==='skydive'&&t.limit){
     if(t.sending){stopPrompt(t,'上次提交状态不明，已停止以免重复');continue}
     if(t.target&&!device(t.target)){stopPrompt(t,'设备已到期');continue}
@@ -294,9 +371,22 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
     }
     if(now()<t.next)continue
     if(now()>=t.next+grace){stopPrompt(t,'超过一小时，已停止，未补发');continue}
-    if(!dispatch||isBusy())continue
+    if(!dispatch||t.retryAt>now())continue
+    if(isBusy()){
+     if(input)defer(t,'Skydive 正在使用语音')
+     continue
+    }
     running=t.id
-    try{await submitPrompt(t)}finally{running=undefined}
+    try{
+     let ready
+     if(input){
+      ready=await inputReady(t)
+      if(!ready)continue
+      if(!t.enabled||!dispatch||isBusy()||isSuspended(t)||t.target&&!device(t.target))continue
+      if(now()>=t.next+grace){stopPrompt(t,'超过一小时，已停止，未补发');continue}
+     }
+     await submitPrompt(t,ready?.pid)
+    }finally{running=undefined}
     continue
    }
    if(t.schedule==='once'){
@@ -321,13 +411,13 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
    t.next=now()+t.minutes*60000
    try{
     if(t.mode==='project'){
-     const {key,text}=await snapshot()
+     const {key,text}=await snapshot(receiptTargets?t.project:undefined)
      if(!t.enabled||now()>=t.expires)continue
      const changed=t.key&&key!==t.key
      t.status=changed?'检测到项目变更':t.key?'无新变更':'已建立基线'
      t.key=key;t.last=text
      t.history=[{at:now(),text:t.status+' · '+text},...t.history].slice(0,12)
-     if(changed&&t.target)notify(t.target,t.name+' · '+text)
+     if(changed&&t.target)notify(t.target,t.name+' · '+text,t.id)
     }else{
      if(!dispatch)throw Error()
      t.pending=now()+Math.max(10,t.minutes)*60000
@@ -337,7 +427,7 @@ export function createTasks({db,save,notify,device,snapshot=projectSnapshot,disp
     }
    }catch{
     pause(t,'执行失败，已暂停，请检查本机环境和授权')
-    if(t.target&&device(t.target))notify(t.target,t.name+' · 检查失败，已暂停')
+    if(t.target&&device(t.target))notify(t.target,t.name+' · 检查失败，已暂停',t.id)
    }finally{running=undefined;save()}
    break
   }

@@ -4,6 +4,7 @@ import {generateKeyPairSync,sign} from 'node:crypto'
 import {listenLocal} from '../direct/rendezvous.js'
 import {signingInput} from '../direct/signed-session.js'
 import {client} from './rendezvous-client.js'
+import {offer,answer} from './rendezvous-descriptions.js'
 
 function key(){
  const {publicKey,privateKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'})
@@ -32,10 +33,6 @@ async function setup(t){
  }
  return {server,pair,advance:ms=>time+=ms}
 }
-const offer=['v=0','m=application 9 UDP/DTLS/SCTP webrtc-datachannel',
- 'a=fingerprint:sha-256 '+'AA:'.repeat(31)+'AA','a=setup:actpass','a=sctp-port:5000',
- 'a=candidate:1 1 udp 123 192.0.2.1 51000 typ host',''].join('\r\n')
-const answer=offer.replace('actpass','active')
 test('two authenticated polls, signed data-only offer and answer, replay and hangup',async t=>{
  const p=(await setup(t)).pair()
  await assert.rejects(p.poll('dial'),/offline/)

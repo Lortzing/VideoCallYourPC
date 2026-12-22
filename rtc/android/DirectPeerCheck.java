@@ -21,6 +21,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.webrtc.CandidatePairChangeEvent;
 import org.webrtc.DataChannel;
 import org.webrtc.IceCandidate;
@@ -84,6 +86,7 @@ public final class DirectPeerCheck {
         media();
         nonTrickle();
         path();
+        recovery();
         channels();
         receive();
         deferredCleanup();
@@ -515,6 +518,8 @@ public final class DirectPeerCheck {
         final List<byte[]> received = Collections.synchronizedList(new ArrayList<byte[]>());
         final Set<Thread> deliveryThreads = Collections.newSetFromMap(new ConcurrentHashMap<Thread, Boolean>());
         volatile boolean listenerFails;
+        volatile boolean trusted = true;
+        volatile int resumeChecks;
         volatile String rejected;
         volatile SignedDescription.Envelope envelope;
 
@@ -522,6 +527,10 @@ public final class DirectPeerCheck {
             peer = new DirectPeer(factory, phoneKey, new SignedDescription(mac, phone, SESSION, EXPIRES, CLOCK),
                 null, 0, options);
             peer.setListener(new DirectPeer.Listener() {
+                @Override public boolean permitResume() {
+                    resumeChecks++;
+                    return trusted;
+                }
                 @Override
                 public void onMessage(byte[] data, boolean binary) {
                     deliveryThreads.add(Thread.currentThread());
@@ -572,6 +581,10 @@ public final class DirectPeerCheck {
 
         void select() {
             connection().observer.onSelectedCandidatePairChanged(event(LOCAL_HOST, REMOTE_HOST));
+        }
+
+        void ice(PeerConnection.IceConnectionState state) {
+            connection().observer.onIceConnectionChange(state);
         }
 
         void awaitReceived(int count) throws InterruptedException {
@@ -673,8 +686,65 @@ public final class DirectPeerCheck {
     }
 
     private static void screen() {
+        test("background and resume use numbered non-display receipts", () -> {
+            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer, () -> true)) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                rig.select();
+                for (int i = 1; i <= 5; i++) {
+                    ByteBuffer frame = ByteBuffer.allocate(14);
+                    frame.put((byte)0x11).putInt(i).putInt(1).putInt(0).put((byte)4).flip();
+                    channel.observer.onMessage(new DataChannel.Buffer(frame, true));
+                    check(screen.frame().length == 1, "packet");
+                    boolean display = i == 1 || i == 5;
+                    if (display) screen.ack(); else screen.backgroundReceipt(i == 4);
+                    byte type = (byte)(display ? 0x12 : i == 4 ? 0x14 : 0x13);
+                    check(Arrays.equals(channel.sent.get(i-1), new byte[]{type,0,0,0,(byte)i}), "receipt");
+                }
+            }
+        });
+        test("interleaved tool packets and screen fragments", () -> {
+            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer, () -> true)) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                rig.select();
+                ToolWire wire = new ToolWire(true);
+                List<ToolWire.Event> tools = Collections.synchronizedList(new ArrayList<>());
+                screen.onTool(data -> tools.add(wire.receive(data, false)));
+                ByteBuffer initial = ByteBuffer.allocate(14);
+                initial.put((byte)0x11).putInt(1).putInt(1).putInt(0).put((byte)0).flip();
+                channel.observer.onMessage(new DataChannel.Buffer(initial, true));
+                check(screen.frame().length == 1, "initial screen before configuration");
+                screen.ack();
+                byte[] frame = new byte[16385];
+                frame[16384] = 42;
+                ByteBuffer first = ByteBuffer.allocate(13 + 16384);
+                first.put((byte)0x11).putInt(2).putInt(frame.length).putInt(0).put(frame, 0, 16384).flip();
+                channel.observer.onMessage(new DataChannel.Buffer(first, true));
+                ByteBuffer config = ByteBuffer.allocate(19);
+                config.put((byte)0x31).put((byte)'C').putLong(0).putLong(1).put((byte)1).flip();
+                channel.observer.onMessage(new DataChannel.Buffer(config, true));
+                ByteBuffer last = ByteBuffer.allocate(14);
+                last.put((byte)0x11).putInt(2).putInt(frame.length).putInt(16384).put((byte)42).flip();
+                channel.observer.onMessage(new DataChannel.Buffer(last, true));
+                check(Arrays.equals(frame, screen.frame()) && tools.size() == 1
+                    && tools.get(0).flags == 1, "tool does not alter frame sequence or payload");
+                byte[] press = ToolWire.press(tools.get(0).id, true);
+                screen.sendTool(press, () -> true);
+                screen.ack();
+                check(channel.sent.size() == 3 && Arrays.equals(channel.sent.get(1), press)
+                    && Arrays.equals(channel.sent.get(2), new byte[]{0x12,0,0,0,2})
+                    && rig.connection().stats == 7, "tool and ACK each pass fresh path checks");
+                java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+                screen.sendTool(ToolWire.pcm(tools.get(0).id, new byte[2], 2), () -> checks.incrementAndGet() < 2);
+                check(channel.sent.size() == 3 && checks.get() == 2, "release during path verification drops PCM");
+                rig.ice(PeerConnection.IceConnectionState.DISCONNECTED);
+                screen.sendTool(press, () -> true);
+                check(channel.sent.size() == 3, "press events never wait for reconnect");
+            }
+        });
         test("maximum frame while statistics are delayed", () -> {
-            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer)) {
+            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer, () -> true)) {
                 rig.answer();
                 FakeChannel channel = rig.connect();
                 rig.select();
@@ -707,7 +777,7 @@ public final class DirectPeerCheck {
             }
         });
         test("screen assembly and acknowledgement", () -> {
-            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer)) {
+            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer, () -> true)) {
                 rig.answer();
                 FakeChannel channel = rig.connect();
                 rig.select();
@@ -887,6 +957,181 @@ public final class DirectPeerCheck {
         });
     }
 
+    private static void recovery() {
+        final PeerConnection.IceConnectionState down = PeerConnection.IceConnectionState.DISCONNECTED;
+        final PeerConnection.IceConnectionState up = PeerConnection.IceConnectionState.CONNECTED;
+        test("one reconnect deadline, stale callback and fresh statistics", () -> {
+            AtomicLong clock = new AtomicLong();
+            try (Rig rig = new Rig(fast().statsClock(clock::get))) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                rig.select();
+                CountDownLatch held = new CountDownLatch(1);
+                try {
+                    rig.connection().statsGate = held;
+                    channel.observer.onMessage(message(1));
+                    awaitCall(rig.connection(), "getStats");
+                    rig.ice(down);
+                    check(rig.peer.reconnectMillis() == 8000, "pause starts at eight seconds");
+                    clock.set(TimeUnit.SECONDS.toNanos(7));
+                    rig.ice(down);
+                    check(rig.peer.reconnectMillis() == 1000, "repeated disconnect cannot reset the deadline");
+                    expect("reconnecting", "no sends during pause", () -> rig.peer.send(new byte[]{1}, true));
+                    channel.observer.onMessage(message(2));
+                    rig.ice(up);
+                    check(rig.received.isEmpty() && rig.resumeChecks == 0 && channel.sent.isEmpty(),
+                        "connected callback cannot bypass checks");
+                } finally {
+                    held.countDown();
+                }
+                rig.awaitReceived(2);
+                check(rig.peer.reconnectMillis() == 0 && rig.resumeChecks == 1 && rig.connection().stats == 4,
+                    "pre-loss report discarded, path and each packet revalidated");
+                check(rig.received.size() == 2 && rig.received.get(0).length == 1 && rig.received.get(1).length == 2,
+                    "ordered fragments retained across a brief loss");
+                rig.peer.send(new byte[] {1}, true);
+                check(channel.sent.size() == 1 && rig.connection().stats == 5, "fresh check on first send after resume");
+            }
+        });
+        test("expiry closes even with no data traffic", () -> {
+            AtomicLong clock = new AtomicLong();
+            try (Rig rig = new Rig(fast().statsClock(clock::get))) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                DataChannel.Observer delayed = channel.observer;
+                rig.ice(down);
+                clock.set(TimeUnit.MILLISECONDS.toNanos(7999));
+                rig.ice(down);
+                check(rig.peer.reconnectMillis() == 1, "one millisecond left");
+                clock.set(TimeUnit.SECONDS.toNanos(8));
+                rig.peer.reconnectMillis();
+                rig.ice(up);
+                delayed.onMessage(message(1));
+                check(rig.peer.awaitClosed(3000) && "reconnect-timeout".equals(rig.peer.closeCode())
+                    && rig.received.isEmpty() && rig.resumeChecks == 0, "timeout forbids late ICE and packet callbacks");
+            }
+        });
+        test("loss during resume and late statistics cannot extend the window", () -> {
+            AtomicLong clock = new AtomicLong();
+            try (Rig rig = new Rig(fast().statsClock(clock::get))) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                rig.ice(down);
+                CountDownLatch held = new CountDownLatch(1);
+                try {
+                    rig.connection().statsGate = held;
+                    clock.set(TimeUnit.MILLISECONDS.toNanos(7900));
+                    rig.ice(up);
+                    awaitCall(rig.connection(), "getStats");
+                    rig.ice(down);
+                    check(rig.peer.reconnectMillis() == 100, "second loss keeps original deadline");
+                    channel.observer.onMessage(message(1));
+                    rig.ice(up);
+                    clock.set(TimeUnit.SECONDS.toNanos(8));
+                } finally {
+                    held.countDown();
+                }
+                check(rig.peer.awaitClosed(3000) && "reconnect-timeout".equals(rig.peer.closeCode())
+                    && rig.received.isEmpty() && rig.resumeChecks == 0, "expired verification cannot resume");
+            }
+        });
+        test("stats requested before deadline and returned too late", () -> {
+            AtomicLong clock = new AtomicLong();
+            try (Rig rig = new Rig(fast().statsClock(clock::get))) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                rig.ice(down);
+                CountDownLatch held = new CountDownLatch(1);
+                try {
+                    rig.connection().statsGate = held;
+                    clock.set(TimeUnit.MILLISECONDS.toNanos(7999));
+                    channel.observer.onMessage(message(1));
+                    rig.ice(up);
+                    awaitCall(rig.connection(), "getStats");
+                    clock.set(TimeUnit.SECONDS.toNanos(8));
+                } finally {
+                    held.countDown();
+                }
+                check(rig.peer.awaitClosed(3000) && "reconnect-timeout".equals(rig.peer.closeCode())
+                    && rig.received.isEmpty(), "late valid report cannot reopen the path");
+            }
+        });
+        test("resume requires trust and direct transport", () -> {
+            for (String reason : new String[]{"closed", "ice-failed", "revoked", "path-not-direct"}) {
+                try (Rig rig = new Rig(fast())) {
+                    rig.answer();
+                    FakeChannel channel = rig.connect();
+                    rig.ice(down);
+                    channel.observer.onMessage(message(1));
+                    switch (reason) {
+                        case "closed": rig.peer.close(); break;
+                        case "ice-failed": rig.ice(PeerConnection.IceConnectionState.FAILED); break;
+                        case "revoked": rig.trusted = false; break;
+                        default: rig.connection().report = report("relay", "host", "connected", CIPHER, "192.0.2.2");
+                    }
+                    rig.ice(up);
+                    check(rig.peer.awaitClosed(3000) && reason.equals(rig.peer.closeCode())
+                        && rig.received.isEmpty() && channel.sent.isEmpty(), "no resume after " + reason);
+                }
+            }
+        });
+        test("screen rechecks registration off the callback thread and honors concurrent stop", () -> {
+            for (boolean stop : new boolean[]{false, true}) {
+                CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+                Thread caller = Thread.currentThread();
+                try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer, () -> {
+                    if (caller == Thread.currentThread()) throw new AssertionError("blocking SDK callback");
+                    entered.countDown();
+                    try {
+                        return release.await(3, TimeUnit.SECONDS) && stop;
+                    } catch (InterruptedException cancelled) {
+                        return false;
+                    }
+                })) {
+                    rig.answer();
+                    FakeChannel channel = rig.connect();
+                    rig.ice(down);
+                    channel.observer.onMessage(message(1));
+                    rig.ice(up);
+                    try {
+                        check(entered.await(3, TimeUnit.SECONDS) && screen.reconnectMillis() > 0,
+                            "storage check holds the session paused");
+                        if (stop) screen.close();
+                    } finally {
+                        release.countDown();
+                    }
+                    check(rig.peer.awaitClosed(3000) && !screen.isOpen() && channel.sent.isEmpty()
+                        && (stop ? "closed" : "revoked").equals(rig.peer.closeCode()),
+                        "registration refusal or concurrent close cannot restore delivery");
+                }
+            }
+        });
+        test("ACK waits through a paused path", () -> {
+            try (Rig rig = new Rig(fast()); ScreenChannel screen = new ScreenChannel(rig.peer, () -> true)) {
+                rig.answer();
+                FakeChannel channel = rig.connect();
+                ByteBuffer packet = ByteBuffer.allocate(17);
+                packet.put((byte)0x11).putInt(1).putInt(4).putInt(0).putInt(42).flip();
+                channel.observer.onMessage(new DataChannel.Buffer(packet, true));
+                check(screen.frame().length == 4, "frame ready for display before loss");
+                rig.ice(down);
+                java.util.concurrent.FutureTask<Void> ack = new java.util.concurrent.FutureTask<>(() -> {
+                    screen.ack();
+                    return null;
+                });
+                Thread reader = new Thread(ack);
+                reader.start();
+                for (int i = 0; i < 300 && reader.getState() != Thread.State.WAITING && !ack.isDone(); i++)
+                    Thread.sleep(5);
+                check(reader.getState() == Thread.State.WAITING && channel.sent.isEmpty(), "ack blocked during loss");
+                rig.ice(up);
+                ack.get(3, TimeUnit.SECONDS);
+                check(channel.sent.size() == 1 && rig.connection().stats == 3,
+                    "one ACK after separate resume and send checks");
+            }
+        });
+    }
+
     private static void channels() {
         test("single data channel", () -> {
             Rig rig = new Rig(fast());
@@ -975,12 +1220,18 @@ public final class DirectPeerCheck {
                 FakeChannel channel = closed.connect();
                 closed.select();
                 closed.connection().deliverStats = false;
-                for (int index = 0; index < 3; index++) channel.observer.onMessage(message(2));
+                // 模拟 SDK 已经取得回调的在途消息。异步清理会清空通道上的 observer。
+                DataChannel.Observer inFlight = channel.observer;
+                for (int index = 0; index < 3; index++) inFlight.onMessage(message(2));
                 closed.peer.close();
-                channel.observer.onMessage(message(2));
+                inFlight.onMessage(message(2));
                 closed.connection().deliverStats = true;
                 check(closed.peer.awaitClosed(3000) && closed.received.isEmpty(),
                     "queued and later messages are rejected after close");
+                check(channel.unregistered == 1 && channel.observer == null,
+                    "cleanup unregisters the observer exactly once");
+                inFlight.onMessage(message(2));
+                check(closed.received.isEmpty(), "a callback retained past unregistration cannot deliver");
             } finally {
                 closed.close();
             }

@@ -3,6 +3,22 @@ import WebRTC
 import CryptoKit
 import AppKit
 
+private actor RetirementProbe {
+    private var inflight = 0, peak = 0, total = 0
+    func perform() async -> Bool {
+        inflight += 1
+        total += 1
+        peak = max(peak,inflight)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while total < 2 && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        inflight -= 1
+        return true
+    }
+    var bounded: Bool { total == 16 && (2...4).contains(peak) && inflight == 0 }
+}
+
 // Two SDK peers in a single sandboxed process. No media tracks, STUN or TURN.
 // All descriptions stay in memory. Only loopback addresses may be exchanged.
 private enum Failure: Error { case setup, timeout, description, address, data, stats }
@@ -112,6 +128,22 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
     }
 }
 
+#if RTC_PEER_LOOP
+@MainActor private final class LoopTools: ToolEndpoint {
+    var pipe: ToolPipe?
+    var received: [ToolPacket] = []
+    func begin(_ pipe: ToolPipe, peer: String?, automatic: Bool, window: Bool) {
+        self.pipe = pipe
+        interrupted(false)
+    }
+    func interrupted(_ paused: Bool) {
+        if !paused { pipe?.send(ToolPacket(.config, ToolPacket.backgroundConfigID(), Data([1]))) }
+    }
+    func receive(_ packet: ToolPacket) throws { received.append(packet) }
+    func end() { pipe = nil }
+}
+#endif
+
 @main struct RTCDataLoop {
     static func filtered(_ sdp:String) -> String? {
         var lines = [String]()
@@ -141,10 +173,14 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         }
     }
     @MainActor static func run() async throws {
+        #if RTC_PEER_LOOP
+        let factory = PairedRTC.factory
+        #else
         RTCSetMinDebugLogLevel(.none)
         RTCInitializeSSL()
         defer { RTCCleanupSSL() }
         let factory = RTCPeerConnectionFactory()
+        #endif
         let options = RTCPeerConnectionFactoryOptions()
         options.ignoreLoopbackNetworkAdapter = false
         options.ignoreEthernetNetworkAdapter = true
@@ -162,6 +198,12 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         let macPublic = DeviceKeyPublic(x963:mac.publicKey.x963Representation)!
         let argument = CommandLine.arguments.dropFirst().first
         #if RTC_PEER_LOOP
+        if ["--paired", "--paired-screen", "--paired-auto", "--paired-repeat"].contains(argument) {
+            try await paired(factory, simulateScreen: argument != "--paired",
+                automatic: argument == "--paired-auto" || argument == "--paired-repeat",
+                repeatStandby: argument == "--paired-repeat")
+            return
+        }
         if argument == "--peer" {
             let service = RTCService(mac,phone)
             _ = try await service.start()
@@ -257,6 +299,215 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
         }
         try await checkFrames(sender,receiver)
     }
+
+    #if RTC_PEER_LOOP
+    // Only the signaling transport and device keys are substitutes. No accept(),
+    // screen permission, real capture, external endpoint or system keychain.
+    @MainActor static func paired(_ factory: RTCPeerConnectionFactory, simulateScreen: Bool, automatic: Bool,
+                                  repeatStandby: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rig = try TrustedRendezvousCheck.Rig(root: root)
+        let phone = try rig.owner(rig.phone)
+        var dependencies = PairingController.Dependencies(
+            deviceKey: { rig.mac.key }, trustedStore: { try rig.peers(rig.mac) },
+            identityMarker: { try PrivateFileTrustedPeerStorage(directory: rig.mac.directory,
+                fileName: PairingController.markerFileName) },
+            channel: { _, _ in fatalError("no pairing transport") },
+            port: PairingTransport.port, limit: 120, sleep: PairingController.defaultSleep,
+            signalEndpoint: { .text(TrustedRendezvousCheck.endpoint.absoluteString) },
+            directory: { rig.mac.directory }, nowMs: { rig.clock.now }, enrollmentTransport: rig.service,
+            routeStorage: { try PrivateFileTrustedPeerStorage(directory: rig.mac.directory,
+                fileName: PairedRouteStore.defaultFileName) })
+        let pairing = PairingController(dependencies: dependencies)
+        dependencies.signalEndpoint = { .absent }
+        let offline = PairingController(dependencies: dependencies)
+        offline.refresh()
+        let unsigned = offline.prepareRetirements(offline.peers)
+        guard unsigned.count == 1 else { throw Failure.setup }
+        await offline.retireBatch(unsigned)
+        guard offline.status.contains("服务端撤销未确认") else { throw Failure.setup }
+        let cap = RetirementProbe()
+        let simulated: [PairingController.Retirement] = (0..<16).map { _ in { await cap.perform() } }
+        await offline.retireBatch(simulated)
+        await offline.retireBatch(simulated, until: .now)
+        guard await cap.bounded else { throw Failure.setup }
+        print("Offline route warning, bounded batch and expired request suppression passed")
+        let connect: PairedCall.Connect = { round in
+            let peer = DirectPeer(flow: round.flow, call: round.call, factory: factory, nowMs: { rig.clock.now })
+            return try await peer.connect()
+        }
+        func wait(_ line: Int = #line, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !condition() {
+                guard ContinuousClock.now < deadline else {
+                    print("Paired call timed out at line \(line)")
+                    throw Failure.timeout
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        func failed(_ line: Int = #line) -> Failure {
+            print("Paired call check failed at line \(line)")
+            return .setup
+        }
+        let call = Call()
+        let tools = LoopTools()
+        call.endpoint = tools
+        guard Call.pairedCallUnavailable != nil else { throw failed() }
+        guard !call.startPaired(peerID: rig.mac.peerID, pairing: pairing) else { throw failed() }
+        pairing.refresh()
+        guard let selected = pairing.peers.first, selected.id == rig.mac.peerID else { throw failed() }
+        guard !call.startPaired(peerID: "unknown", pairing: pairing) else { throw failed() }
+        // Cancel a real standby before dialing. A later round must be able to
+        // register again without leaving the old waiter or an online lease.
+        guard call.startPaired(peerID: selected.id, pairing: pairing),
+              call.pairedPeerID == selected.id, !call.available,
+              !call.startPaired(peerID: "unknown", pairing: pairing),
+              call.pairedPeerID == selected.id else { throw failed() }
+        try await wait { rig.service.isOnline(TrustedRendezvousCheck.route) }
+        call.stop()
+        guard !call.available, !call.startPaired(peerID: selected.id, pairing: pairing) else { throw failed() }
+        try await wait { !call.releasing }
+        guard call.available, !call.offlineUnconfirmed, rig.service.hangups == 0,
+              !rig.service.isOnline(TrustedRendezvousCheck.route) else { throw failed() }
+        for index in 0..<2 {
+            let mobile = PairedCall(owner: phone, role: .phone, allowed: { true }, open: connect)
+            if index == 0 {
+                guard mobile.failureMessage(DirectPeerFailure.rejected("test")) == "直连路径未通过校验",
+                      mobile.failureMessage(TrustedRendezvousError.signaling(.transport)) == "无法与信令服务通信"
+                else { throw failed() }
+                if automatic {
+                    let (grant, binding) = try pairing.screenGrant(for: selected.id)
+                    try grant.configure(binding, mode: repeatStandby ? .hour : .once, confirmed: true)
+                }
+                guard call.startPaired(peerID: rig.mac.peerID, pairing: pairing) else { throw failed() }
+                try await wait { rig.service.isOnline(TrustedRendezvousCheck.route) }
+                guard call.phase == .connecting, call.authorizedIncoming() == nil else { throw failed() }
+                let remote = try await mobile.connect()
+                try await wait { call.phase == (automatic ? .sharing : .ringing) }
+                guard call.pairedPeerID == selected.id, call.automaticallyAnswered == automatic,
+                      (call.authorizedIncoming() != nil) != automatic else { throw failed() }
+                if automatic {
+                    let (grant, binding) = try pairing.screenGrant(for: selected.id)
+                    guard try grant.preference(binding)?.mode == (repeatStandby ? .hour : nil) else { throw failed() }
+                    print("Synthetic automatic admission verified before first frame")
+                }
+                if simulateScreen {
+                    guard let host = call.syntheticLink as? ScreenChannel else { throw failed() }
+                    host.simulatePath(.disconnected)
+                    try await wait { call.reconnecting }
+                    guard call.authorizedIncoming() == nil else { throw failed() }
+                    host.simulatePath(.connected)
+                    try await wait { !call.reconnecting }
+                    guard call.syntheticLink === host, automatic || call.authorizedIncoming() === host else { throw failed() }
+                    print("Synthetic interruption, paired recheck and fresh SDK statistics passed")
+                    let jpeg = try syntheticJPEG(seed: 9)
+                    try await call.sendSyntheticFirstFrame(jpeg)
+                    let bytes = try await remote.receive()
+                    guard bytes == jpeg, let decoded = try? ScreenJPEG.decode(bytes),
+                          !call.receivedFirstAck else { throw failed() }
+                    let receipt = FrameReceipt()
+                    var submitted = false
+                    let render = Task {
+                        try await receipt.wait(for: decoded) { submitted = true }
+                        try await remote.send(Data([2]))
+                    }
+                    try await wait { submitted }
+                    guard !call.receivedFirstAck, tools.pipe == nil, receipt.applied(decoded) else { throw failed() }
+                    try await render.value
+                    try await wait { call.receivedFirstAck }
+                    guard call.diagnostics.first != nil, call.diagnostics.frames == 1,
+                          call.diagnostics.bytes == jpeg.count,
+                          pairing.peers.first?.lastConnectedAtMs == rig.clock.now else { throw failed() }
+                    print("Selected device to synthetic first-frame receipt, diagnostics and recent success passed")
+                    guard let pipe = tools.pipe else { throw failed() }
+                    let hello = try ToolPacket(await remote.receive(), fromPhone: false)
+                    guard hello.kind == .config, hello.value == 1 else { throw failed() }
+                    let speech = ToolPacket(.speech, UUID(), Data("合成回环".utf8))
+                    let samples = Data(repeating: 0, count: 1280)
+                    let sent = [ToolPacket(.press, hello.id, Data([1])), ToolPacket(.mic, hello.id, samples),
+                                ToolPacket(.press, hello.id, Data([0])), ToolPacket(.receipt, speech.id, Data([1]))]
+                    guard pipe.send(speech) else { throw failed() }
+                    let frameTask = Task { try await call.sendSyntheticFirstFrame(jpeg) }
+                    for packet in sent { try await remote.sendTool(packet.bytes) { true } }
+                    let left = try await remote.receive(), right = try await remote.receive()
+                    guard (left == speech.bytes && right == jpeg) || (right == speech.bytes && left == jpeg)
+                    else { throw failed() }
+                    try await frameTask.value
+                    try await remote.send(Data([2]))
+                    try await wait { tools.received.count == sent.count }
+                    guard tools.received == sent, ToolPacket.offersMP3(hello.id) else { throw failed() }
+                    let support = ToolPacket(.receipt, hello.id, Data([1]))
+                    try await remote.sendTool(support.bytes) { true }
+                    try await wait { tools.received.last == support }
+                    let sample = Data(repeating: 7, count: 31248)
+                    let music = try ToolPacket.mp3(sample, id: UUID())
+                    guard pipe.send(music) else { throw failed() }
+                    var assembly = ToolDrawing(kind: .mp3)
+                    var result: Data?
+                    for expected in music {
+                        let part = try ToolPacket(await remote.receive(), fromPhone: false)
+                        guard part == expected else { throw failed() }
+                        result = try assembly.append(part)
+                    }
+                    guard result == sample else { throw failed() }
+                    print("M capability and synthetic audio fragment transport passed")
+                    host.simulatePath(.disconnected)
+                    try await wait { pipe.paused }
+                    guard !pipe.send(speech) else { throw failed() }
+                    host.simulatePath(.connected)
+                    try await wait { !pipe.paused }
+                    let refreshed = try ToolPacket(await remote.receive(), fromPhone: false)
+                    guard refreshed.kind == .config, refreshed.id != hello.id else { throw failed() }
+                    print("Full duplex synthetic PCM, independent tool and image receipts, fresh recovery scope passed")
+                }
+                if repeatStandby {
+                    remote.close()
+                    try await wait { call.phase == .connecting && rig.service.isOnline(TrustedRendezvousCheck.route) }
+                    guard await mobile.release() else { throw failed() }
+                    let next = PairedCall(owner: phone, role: .phone, allowed: { true }, open: connect)
+                    let receiver = try await next.connect()
+                    try await wait { call.phase == .sharing && call.automaticallyAnswered }
+                    guard !call.receivedFirstAck else { throw failed() }
+                    pairing.revokePhone(id: selected.id)
+                    try await wait { call.available }
+                    receiver.close()
+                    _ = await next.release()
+                    // The signer cannot act for a revoked pair. Its lease
+                    // remains visible until expiry and must be reported as such.
+                    guard call.offlineUnconfirmed, !call.automaticallyAnswered,
+                          !call.startPaired(peerID: selected.id, pairing: pairing) else { throw failed() }
+                    rig.clock.set(rig.clock.now + 120_000)
+                    guard !rig.service.isOnline(TrustedRendezvousCheck.route) else { throw failed() }
+                    print("Fresh standby, second authenticated automatic call and active revocation passed")
+                    return
+                }
+                call.stop()
+                try await wait { !call.releasing }
+                remote.close()
+                guard call.phase == .idle, !call.offlineUnconfirmed, rig.service.hangups == 1 else { throw failed() }
+            } else {
+                let mac = try rig.owner(rig.mac)
+                let host = PairedCall(owner: mac, role: .mac, allowed: { true }, open: connect)
+                let opening = Task { try await host.connect() }
+                defer { opening.cancel() }
+                try await wait { rig.service.isOnline(TrustedRendezvousCheck.route) }
+                let receiver = try await mobile.connect(), sender = try await opening.value
+                rig.clock.set(rig.clock.now + 31_000)
+                try await host.validate()
+                try await mobile.validate()
+                try await checkFrames(sender, receiver)
+                guard await host.release(), mac.state == .idle else { throw failed() }
+            }
+            guard await mobile.release(), phone.state == .idle,
+                  !rig.service.isOnline(TrustedRendezvousCheck.route) else { throw failed() }
+            if simulateScreen { return }
+        }
+        print("Paired SDK standby, manual ringing, hangup, redial and post-lease media passed")
+    }
+    #endif
 
     @MainActor static func checkFrames(_ sender:any ScreenConnection, _ receiver:any ScreenConnection) async throws {
         defer { sender.close(); receiver.close() }

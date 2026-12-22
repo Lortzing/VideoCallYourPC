@@ -185,7 +185,7 @@ struct Cipher {
     func receive() async throws -> Data {
         guard let length = Frame.length(try await read(4)),
               length >= FrameCipher.overhead,
-              length <= (cipher.mac ? 128 : 2097152 + FrameCipher.overhead) else { throw LinkError.invalid }
+              length <= (cipher.mac ? 1298 : 2097152) + FrameCipher.overhead else { throw LinkError.invalid }
         let bytes = try await read(length)
         return try cipher.open(bytes)
     }

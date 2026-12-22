@@ -66,6 +66,11 @@ enum InvitationQR {
         return nil
     }
 
+    static func scanned(_ payloads: [String?]) -> InvitationKind? {
+        guard payloads.count == 1, let raw = payloads[0], raw.utf8.count <= maxTextBytes else { return nil }
+        return classify(raw)
+    }
+
     /// 恰好识别一个有效二维码，返回其对应协议（VCP2 或 VC1）的规范文本。
     static func extract(_ data: Data) throws -> String {
         guard data.count <= maxBytes,
@@ -105,6 +110,7 @@ enum InvitationQR {
 
 #if os(macOS)
 import Darwin
+import SystemConfiguration
 struct LocalAddress: Identifiable, Hashable {
     let name: String
     let address: String
@@ -135,6 +141,26 @@ struct LocalAddress: Identifiable, Hashable {
         return first & 0xe0 == 0x20 || first & 0xfe == 0xfc
     }
 
+    // Only auto-select a private address on a local network interface. VPNs,
+    // VM bridges and public endpoints remain available by explicit choice.
+    static func preferred(in values: [Self], primary: String?) -> Self? {
+        values.filter { item in
+            let suffix = item.name.dropFirst(2)
+            return item.name.hasPrefix("en") && !suffix.isEmpty && suffix.allSatisfy(\.isNumber)
+                && eligible(item.address) && item.isPrivate
+        }.min { lhs, rhs in
+            func rank(_ item: Self) -> (Int, Int, String, String) {
+                (item.name == primary ? 0 : 1, IPv4Address(item.address) == nil ? 1 : 0, item.name, item.address)
+            }
+            return rank(lhs) < rank(rhs)
+        }
+    }
+
+    static func automatic(in values: [Self]) -> Self? {
+        let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString) as? [String:Any]
+        return preferred(in: values, primary: global?["PrimaryInterface"] as? String)
+    }
+
     static func available() -> [Self] {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0 else { return [] }
@@ -153,6 +179,85 @@ struct LocalAddress: Identifiable, Hashable {
             }
         }
         return found.sorted { $0.label < $1.label }
+    }
+}
+#endif
+
+#if os(iOS)
+import AVFoundation
+import SwiftUI
+import VisionKit
+
+// Only mounted after the user taps Scan. VisionKit owns camera capture, preview,
+// orientation and focus. No still image, frame or invitation leaves this view.
+struct InvitationScanner: UIViewControllerRepresentable {
+    static var supported: Bool { DataScannerViewController.isSupported }
+    enum Outcome {
+        case recognized(InvitationKind), invalid, unavailable
+    }
+    let finish: (Outcome) -> Void
+
+    @MainActor final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        var finish: ((Outcome) -> Void)?
+        private var permission: Task<Void, Never>?
+        private var settle: Task<Void, Never>?
+
+        func start(_ scanner: DataScannerViewController) {
+            permission = Task { [weak self, weak scanner] in
+                guard let self, let scanner, !Task.isCancelled, finish != nil else { return }
+                guard DataScannerViewController.isSupported else { complete(.unavailable, scanner); return }
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                guard !Task.isCancelled, finish != nil else { return }
+                guard granted, DataScannerViewController.isAvailable else { complete(.unavailable, scanner); return }
+                do { try scanner.startScanning() } catch { complete(.unavailable, scanner) }
+            }
+        }
+        func cancel(_ scanner: DataScannerViewController) {
+            finish = nil
+            permission?.cancel()
+            settle?.cancel()
+            scanner.delegate = nil
+            scanner.stopScanning()
+        }
+        private func complete(_ outcome: Outcome, _ scanner: DataScannerViewController) {
+            let callback = finish
+            cancel(scanner)
+            callback?(outcome)
+        }
+        func dataScanner(_ scanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
+            complete(.unavailable, scanner)
+        }
+        func dataScanner(_ scanner: DataScannerViewController, didAdd added: [RecognizedItem], allItems: [RecognizedItem]) {
+            // Let a second QR in the same scene be reported before accepting one.
+            settle?.cancel()
+            guard allItems.count == 1, case .barcode(let code) = allItems[0],
+                  let kind = InvitationQR.scanned([code.payloadStringValue]) else {
+                complete(.invalid, scanner)
+                return
+            }
+            settle = Task { [weak self, weak scanner] in
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard let scanner else { return }
+                self?.complete(.recognized(kind), scanner)
+            }
+        }
+        func dataScanner(_ scanner: DataScannerViewController, didRemove removed: [RecognizedItem], allItems: [RecognizedItem]) {
+            settle?.cancel()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
+                                                recognizesMultipleItems: true)
+        scanner.delegate = context.coordinator
+        context.coordinator.finish = finish
+        context.coordinator.start(scanner)
+        return scanner
+    }
+    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {}
+    static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
+        coordinator.cancel(scanner)
     }
 }
 #endif

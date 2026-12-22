@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 import org.webrtc.PeerConnectionFactory;
 
 // Android 后台拨号业务（N03/N05 手机侧）：用户选定一台已配对电脑后，在后台完成
@@ -29,7 +30,7 @@ import org.webrtc.PeerConnectionFactory;
 // - 显式 route 的构造器是包内可见的兼容测试入口，包外无法调用；它不做路由记录核对。
 // - Endpoint、PeerConnectionFactory、STUN 主机和端口都由调用方显式给出，构造时校验；
 //   route 只出现在包内的兼容入口。
-// - 拨号复用 RendezvousDial，协商复用 ScreenChannel.answer；两者都不改动。
+// - 拨号复用 RendezvousDial，协商时给 ScreenChannel 绑定本轮复核。恢复前重查身份标记、配对代次和路由。
 // - 不记录任何内容：toString、错误和回调都不含路由标识、设备指纹、端点、会话、密钥、SDP 或候选。
 // - 回调与取消、关闭在同一个提交点串行：每个回调发出之前都在同一把锁里确认没有被取消或关闭，
 //   先到者生效。取消或关闭先到，ready 和 failed 都不再发出（cancel、close 本身就是通知）；
@@ -133,7 +134,7 @@ public final class TrustedDial implements AutoCloseable {
     interface Call {
         RendezvousClient.Kind dial() throws IOException;
 
-        ScreenSession answer() throws IOException, InterruptedException;
+        ScreenSession answer(BooleanSupplier resumeCheck) throws IOException, InterruptedException;
 
         /** 通话在当前记录下是否仍然有效。 */
         boolean isCurrent();
@@ -154,7 +155,7 @@ public final class TrustedDial implements AutoCloseable {
     /** ScreenChannel.answer 的形状；测试用替身替换它，不加载原生代码。 */
     interface Answer {
         ScreenSession answer(RendezvousDial dial, DeviceKey key, PeerConnectionFactory factory,
-                             String stunHost, int stunPort) throws IOException, InterruptedException;
+                             String stunHost, int stunPort, BooleanSupplier resumeCheck) throws IOException, InterruptedException;
     }
 
     // MARK: - 字段
@@ -379,7 +380,7 @@ public final class TrustedDial implements AutoCloseable {
             }
             checkStopped();
             answering = true;
-            ScreenSession session = current.answer();
+            ScreenSession session = current.answer(resumeCheck(key, own, id, target, route, peers));
             checkStopped();
             // 交付之前再核对一次：撤销、换钥、忘记、改名或记录不可读都不交给界面。
             recheck(key, own, id, target, route);
@@ -484,8 +485,28 @@ public final class TrustedDial implements AutoCloseable {
         return Presence.target(key, own.x963(), peers, id, record.publicKey().x963(), record.pairedAtMs());
     }
 
+    // Bind this attempt's original target and route before creating the channel. After handoff
+    // the dial facade may be closed by the UI. The channel owns cancellation from that point.
+    private BooleanSupplier resumeCheck(DeviceKey key, DeviceKeyPublic own, String id,
+                                        Presence.Target target, String route, TrustedPeers original) {
+        return () -> {
+            try {
+                // The original store advances only for this call's first displayed ACK. It
+                // rejects any external write as stale, including rename and re-pair.
+                synchronized (original) {
+                    Presence.Target current = Presence.target(key, own.x963(), original, id,
+                        target.publicKey(), target.pairedAtMs());
+                    recheck(key, own, id, current, route);
+                }
+                return true;
+            } catch (Failure | TrustedPeersException | PresenceException | RuntimeException rejected) {
+                return false;
+            }
+        };
+    }
+
     /**
-     * 交付界面之前的复核：标记再核对一次；重新打开记录，按固定的目标核对一遍，并要求写入代数没有变化；
+     * 交付界面和断线恢复之前的复核：标记再核对一次；重新打开记录，按固定的目标核对一遍，并要求写入代数没有变化；
      * 产品入口再从同目录读一次路由，必须仍是拨号时的那一条。
      */
     private void recheck(DeviceKey key, DeviceKeyPublic own, String id, Presence.Target target, String route)
@@ -688,8 +709,8 @@ public final class TrustedDial implements AutoCloseable {
         }
 
         @Override
-        public ScreenSession answer() throws IOException, InterruptedException {
-            ScreenSession opened = answer.answer(dial, key, factory, stunHost, stunPort);
+        public ScreenSession answer(BooleanSupplier resumeCheck) throws IOException, InterruptedException {
+            ScreenSession opened = answer.answer(dial, key, factory, stunHost, stunPort, resumeCheck);
             synchronized (lock) {
                 session = opened;
             }

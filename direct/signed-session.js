@@ -91,6 +91,8 @@ function loadKey(key){
  return loaded
 }
 
+export function validateDeviceKey(key){loadKey(key)}
+
 function checked({protocol,role,session,expiresAt,message}){
  if(!isId(protocol)||Buffer.byteLength(protocol,'utf8')>MAX_PROTOCOL_BYTES)fail('invalid-envelope')
  if(typeof role!=='string')fail('invalid-envelope')

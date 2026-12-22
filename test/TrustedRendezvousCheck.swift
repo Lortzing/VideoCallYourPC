@@ -15,7 +15,9 @@ import CryptoKit
 // 运行数据放在系统临时目录下自动创建的唯一子目录里，结束时只删除这个子目录。
 // -D RTC_LOOP 只让 RendezvousClientCheck 不带入口；-DLOOPBACK 只为 Link.swift 在本机可编译。
 
+#if !RTC_PEER_LOOP
 @main
+#endif
 struct TrustedRendezvousCheck {
     enum Failure: Error { case setup, timeout }
 
@@ -729,7 +731,7 @@ struct TrustedRendezvousCheck {
             exit(2)
         }
         for (name, body) in [("configuration", configurationChecks), ("refused", refusedChecks),
-                             ("success", successChecks), ("cancel", cancelChecks), ("recheck", recheckChecks),
+                             ("lookup", lookupChecks), ("success", successChecks), ("cancel", cancelChecks), ("recheck", recheckChecks),
                              ("before-delivery", preDeliveryChecks), ("race", raceChecks),
                              ("main-actor", mainActorChecks), ("leak", leakChecks)] {
             stage(name)
@@ -880,6 +882,38 @@ struct TrustedRendezvousCheck {
 
     // MARK: 三、合成成功：两端交付、签名描述交换、交接、关闭、再来一轮
 
+    @MainActor static func lookupChecks(_ root: URL) async {
+        guard let rig = rig(root, "lookup") else { return }
+        do {
+            let phone = try rig.owner(rig.phone).configuration
+            let mac = try rig.rawFlow(rig.mac)
+            let offline = try await TrustedRendezvous.lookup(phone, pairedAtMs: pairedAt)
+            check(offline == .offline, "not registered")
+            _ = try await mac.poll()
+            let online = try await TrustedRendezvous.lookup(phone, pairedAtMs: pairedAt)
+            if case .online(let end) = online { check(end > now, "registered and current") }
+            else { check(false, "no valid lookup") }
+            check(rig.service.count("presence:lookup") == 2 && rig.service.count("presence:dial") == 0
+                  && !rig.service.hasCall(route), "lookup cannot dial")
+            do {
+                _ = try await TrustedRendezvous.lookup(phone, pairedAtMs: pairedAt + 1)
+                check(false, "wrong generation")
+            } catch TrustedRendezvousError.pairingChanged {
+                check(rig.service.count("presence:lookup") == 2, "stale generation blocked before request")
+            }
+            rig.service.setHook { entry in
+                if entry.label == "presence:lookup" { try? rig.repairKeepingRoute(rig.phone) }
+            }
+            defer { rig.service.setHook(nil) }
+            do {
+                _ = try await TrustedRendezvous.lookup(phone, pairedAtMs: pairedAt)
+                check(false, "repaired while looking up")
+            } catch TrustedRendezvousError.pairingChanged {
+                check(!rig.service.hasCall(route), "rechecked pairing after response")
+            }
+        } catch { check(false, "presence lookup failed") }
+    }
+
     @MainActor static func successChecks(_ root: URL) async {
         guard let rig = rig(root, "success"),
               let mac = ok("mac owner", { try rig.owner(rig.mac) }),
@@ -898,6 +932,7 @@ struct TrustedRendezvousCheck {
                 try await phoneSession.recheck()
             }
             check(!macSession.isHandedOff && !phoneSession.isHandedOff, "nothing is handed off before the host claims")
+            await expect(.closed, "media requires claim") { try await macSession.recheckMedia() }
             await expect(.busy, "no second dial while delivered") { _ = try await phone.dial() }
             await expect(.busy, "no second standby while delivered") { _ = try await mac.standby(pause: fast) }
 
@@ -913,6 +948,11 @@ struct TrustedRendezvousCheck {
             try await macSession.flow.claim(macSession.call)
             try await phoneSession.flow.claim(phoneSession.call)
             check(macSession.isHandedOff && phoneSession.isHandedOff, "both sides handed off")
+            try await macSession.recheckMedia()
+            try await phoneSession.recheckMedia()
+            try rig.saveRoute(rig.mac, nextRoute)
+            await expect(.routeChanged, "changed route blocks answer") { try await macSession.recheckMedia() }
+            try rig.saveRoute(rig.mac, route)
 
             let macRelease = await macSession.close()
             let phoneRelease = await phoneSession.close()

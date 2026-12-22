@@ -5,15 +5,26 @@ import UniformTypeIdentifiers
 // One transport per authenticated call. Data([2]) is the existing in-process
 // acknowledgement. The RTC transport binds it to a specific frame on the wire.
 @MainActor protocol ScreenConnection: AnyObject {
+    var selectedTypes: [String] { get }
     var isAuthorized: Bool { get }
+    var recovering: Bool { get }
+    func checkRecovery() async throws
     func send(_ bytes:Data) async throws
     func sendScreen(_ bytes:Data, allowed:() -> Bool) async throws
+    func sendTool(_ bytes:Data, allowed:() -> Bool) async throws
     func receive() async throws -> Data
     func close()
 }
 
 extension ScreenConnection {
+    var selectedTypes: [String] { [] }
     var isAuthorized:Bool { true }
+    var recovering:Bool { false }
+    func checkRecovery() async throws {}
+    func sendTool(_ bytes:Data, allowed:() -> Bool) async throws {
+        guard allowed() else { return }
+        try await send(bytes)
+    }
     func sendScreen(_ bytes:Data, allowed:() -> Bool) async throws {
         guard allowed() else { throw ScreenStreamError.closed }
         try await send(bytes)
@@ -21,6 +32,37 @@ extension ScreenConnection {
 }
 
 enum ScreenStreamError: Error { case invalid, closed, unverified }
+
+// A decoded image waits for its own view callback. Cancel wakes the reader
+// even when the view disappears before the next refresh.
+@MainActor final class FrameReceipt {
+    private var pending: (ObjectIdentifier, CheckedContinuation<Void,Error>)?
+
+    func isPending(_ image: AnyObject) -> Bool {
+        pending?.0 == ObjectIdentifier(image)
+    }
+
+    func wait(for image: AnyObject, publish: () -> Void) async throws {
+        guard pending == nil, !Task.isCancelled else { throw ScreenStreamError.closed }
+        try await withCheckedThrowingContinuation { continuation in
+            pending = (ObjectIdentifier(image), continuation)
+            publish()
+        }
+    }
+
+    @discardableResult func applied(_ image: AnyObject) -> Bool {
+        guard let (id, continuation) = pending, id == ObjectIdentifier(image) else { return false }
+        pending = nil
+        continuation.resume()
+        return true
+    }
+
+    func cancel() {
+        let previous = pending
+        pending = nil
+        previous?.1.resume(throwing: ScreenStreamError.closed)
+    }
+}
 
 enum ScreenJPEG {
     static let limit = 2 * 1024 * 1024
@@ -92,7 +134,8 @@ struct ScreenStream {
     var hasNext: Bool { state == .sending }
 
     mutating func acknowledge(_ packet:Data) throws {
-        guard state == .waiting, packet == ack else { throw invalid() }
+        guard state == .waiting, packet.count == 5, let type = packet.first,
+              (0x12...0x14).contains(type), packet.dropFirst() == word(number) else { throw invalid() }
         advance()
     }
     mutating func receive(_ packet:Data) throws -> Data? {

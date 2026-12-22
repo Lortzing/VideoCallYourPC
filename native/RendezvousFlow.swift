@@ -18,6 +18,7 @@ import Foundation
     private var last: Int64 = 0
     private var closed = false
     private var idleWaiters: [CheckedContinuation<Void,Never>] = []
+    private var ending: Task<Void,Never>?
     private(set) var call: RendezvousCall?
 
     var role:PresenceRole { client.signer.role }
@@ -209,7 +210,11 @@ import Foundation
     func ended(_ id:RendezvousCall) {
         guard id == call else { return }
         invalidate()
-        Task { try? await hangup(id) }
+        let prior = ending
+        ending = Task {
+            await prior?.value
+            if let now = try? client.clock(), id.expiresAtMs > now { try? await hangup(id) }
+        }
     }
 
     func invalidate() {
@@ -242,6 +247,8 @@ import Foundation
         await withCheckedContinuation { (continuation: CheckedContinuation<Void,Never>) in
             if busy { idleWaiters.append(continuation) } else { continuation.resume() }
         }
+        await ending?.value
+        ending = nil
         if let old, old.expiresAtMs > (try client.clock()) { try? await hangup(old) }
         guard role == .mac else { return }
         guard case .offline = try await client.goOffline() else { throw RendezvousError.malformedResponse }

@@ -224,6 +224,38 @@ final class TrustedRendezvous: @unchecked Sendable {
                                            markerStorage: configuration.markerStorage)
     }
 
+    enum Availability: Sendable, Equatable {
+        case online(until: Int64), busy(until: Int64), offline
+    }
+
+    static func retirement(_ input: Configuration, pairedAtMs: Int64) throws -> @Sendable () async -> Bool {
+        guard input.role == .mac else { throw TrustedRendezvousError.wrongRole }
+        let resolved = try resolve(TrustedRendezvous(configuration: input).configuration)
+        guard resolved.pin.target.pairedAtMs == pairedAtMs else { throw TrustedRendezvousError.pairingChanged }
+        return try resolved.client.prepareRetirement()
+    }
+
+    /// Signed read-only lookup. Never open a negotiation or return session data.
+    static func lookup(_ input: Configuration, pairedAtMs: Int64) async throws -> Availability {
+        guard input.role == .phone else { throw TrustedRendezvousError.wrongRole }
+        let configuration = try TrustedRendezvous(configuration: input).configuration
+        try Task.checkCancellation()
+        let first = try resolve(configuration)
+        guard first.pin.target.pairedAtMs == pairedAtMs else { throw TrustedRendezvousError.pairingChanged }
+        try Task.checkCancellation()
+        let result = try await first.client.lookup()
+        try Task.checkCancellation()
+        let checked = try resolve(configuration)
+        guard first.pin == checked.pin else { throw drift(first.pin, checked.pin) }
+        switch result {
+        case .online(let until): return until > configuration.nowMs() ? .online(until: until) : .offline
+        case .offline: return .offline
+        case .incoming(let call), .snapshot(let call, _):
+            return call.expiresAtMs > configuration.nowMs() ? .busy(until: call.expiresAtMs) : .offline
+        default: throw RendezvousError.malformedResponse
+        }
+    }
+
     /// 当前阶段。
     var state: TrustedRendezvousState { lock.withLock { current } }
 
@@ -521,11 +553,22 @@ final class TrustedRendezvousSession {
     /// 同一配对时间和同一路由；路由文本相同但代次或指纹变了同样拒绝。
     /// 可重复调用；文件、密钥和记录都在 MainActor 之外读取。失败时调用方应 close()。
     nonisolated func recheck() async throws {
-        let resolved = try TrustedRendezvous.resolve(configuration)
-        guard resolved.pin == pin else { throw TrustedRendezvous.drift(pin, resolved.pin) }
+        try await recheckPairing()
         guard call.expiresAtMs > configuration.nowMs() else {
             throw TrustedRendezvousError.signaling(.callExpired)
         }
+    }
+
+    // A verified direct channel can outlive the negotiation deadline. Only
+    // after claim may a manual answer use the pairing without a live lease.
+    func recheckMedia() async throws {
+        try await recheckPairing()
+        guard isHandedOff else { throw TrustedRendezvousError.closed }
+    }
+
+    private nonisolated func recheckPairing() async throws {
+        let resolved = try TrustedRendezvous.resolve(configuration)
+        guard resolved.pin == pin else { throw TrustedRendezvous.drift(pin, resolved.pin) }
         try await confirmCurrent()
     }
 

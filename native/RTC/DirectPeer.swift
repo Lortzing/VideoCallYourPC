@@ -148,12 +148,13 @@ final class DirectPeer {
     var isConnected: Bool { link != nil }
 
     /// 建立连接、交换已签名描述、打开数据通道并交接。失败或取消时释放一切并结束这通呼叫。
-    func connect() async throws -> any ScreenConnection {
+    private static var recent = RecentInterfaces()
+    func connect(scope: String? = nil) async throws -> any ScreenConnection {
         guard !started else { throw DirectPeerFailure.busy }
         started = true
         do {
             let link = try await withTaskCancellationHandler {
-                try await self.negotiate()
+                try await self.negotiate(scope: scope)
             } onCancel: {
                 Task { @MainActor [weak self] in self?.release() }
             }
@@ -171,7 +172,7 @@ final class DirectPeer {
 
     // MARK: 协商
 
-    private func negotiate() async throws -> any ScreenConnection {
+    private func negotiate(scope: String?) async throws -> any ScreenConnection {
         let mac = flow.role == .mac
         guard flow.call == call else { throw DirectPeerFailure.callMismatch }
         let remaining = call.expiresAtMs - nowMs()
@@ -186,13 +187,18 @@ final class DirectPeer {
         let channel: any DirectChannel
         let local: DirectDescription
         let remote: String
+        func complete(_ kind: DirectDescription.Kind) throws -> DirectDescription {
+            let description = try Self.complete(engine, kind)
+            guard let scope else { return description }
+            return DirectDescription(kind: kind, sdp: Self.recent.preferred(description.sdp, for: scope))
+        }
         if mac {
             let created = try engine.makeChannel()
             try Self.check(created)
             let offer = try await within(deadline) { try await engine.offer() }
             try await within(deadline) { try await engine.setLocal(offer) }
             try await engine.gathering.wait(until: deadline)
-            local = try Self.complete(engine, .offer)
+            local = try complete(.offer)
             try Self.admit(gate, .local, local)
             try Self.alive(engine)
             try await within(deadline) { try await self.flow.submit(local.sdp, for: self.call) }
@@ -210,7 +216,7 @@ final class DirectPeer {
             let answer = try await within(deadline) { try await engine.answer() }
             try await within(deadline) { try await engine.setLocal(answer) }
             try await engine.gathering.wait(until: deadline)
-            local = try Self.complete(engine, .answer)
+            local = try complete(.answer)
             try Self.admit(gate, .local, local)
             engine.selectionReady()
             // 门控已经拒绝时不再把描述发出去，对端只会看到本端结束呼叫。
@@ -226,6 +232,9 @@ final class DirectPeer {
                                    DirectSDP.candidates(in: local.sdp), DirectSDP.candidates(in: remote))
         }
         self.link = link
+        if let scope, link.isAuthorized, let tag = gate.provedInterface {
+            Self.recent.remember(tag, for: scope)
+        }
         return link
     }
 
@@ -285,6 +294,8 @@ final class DirectPeer {
         case let error as DirectPeerFailure: return error
         case is CancellationError: return CancellationError()
         case let error as DirectRTC.Rejected: return DirectPeerFailure.rejected(error.code)
+        case ScreenStreamError.unverified: return DirectPeerFailure.rejected("unverified-path")
+        case ScreenStreamError.invalid: return DirectPeerFailure.channel
         case is RendezvousError: return DirectPeerFailure.signaling
         default: return DirectPeerFailure.closed
         }
@@ -381,6 +392,7 @@ private final class SDKEngine: NSObject, DirectEngine, RTCPeerConnectionDelegate
     private let lock = NSLock()
     private var channel: RTCDataChannel?
     private var wrapper: SDKChannel?
+    private let selectionLock = NSLock()
     private var pending: (String, String)?
     private var gateReady = false
     private var closed = false
@@ -448,6 +460,9 @@ private final class SDKEngine: NSObject, DirectEngine, RTCPeerConnectionDelegate
     }
 
     func selectionReady() {
+        // Do not replay an older buffered pair after a live callback.
+        selectionLock.lock()
+        defer { selectionLock.unlock() }
         let pair: (String, String)? = lock.withLock {
             guard !closed else { return nil }
             gateReady = true
@@ -552,6 +567,8 @@ private final class SDKEngine: NSObject, DirectEngine, RTCPeerConnectionDelegate
 
     func peerConnection(_ pc: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
                         remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int32, changeReason: String) {
+        selectionLock.lock()
+        defer { selectionLock.unlock() }
         let pair = (DirectSDP.candidateText(local.sdp), DirectSDP.candidateText(remote.sdp))
         let now: Bool = lock.withLock {
             guard !closed else { return false }

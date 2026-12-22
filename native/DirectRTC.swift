@@ -1,5 +1,42 @@
 import Foundation
 
+// Retain neither SDP nor reusable endpoints. Before signing a new local
+// description, prefer the same interface *if the SDK gathered it again*.
+// Keep the SDK's priorities and every candidate. ICE controls actual checks.
+struct RecentInterfaces {
+    private var entries = [String:(Int,ContinuousClock.Instant)]()
+    static func tag(_ candidate: String) -> Int? {
+        let fields = candidate.split(separator: " ")
+        guard fields.count >= 8, fields[2].lowercased() == "udp",
+              fields[6] == "typ", fields[7] == "host" || fields[7] == "srflx" else { return nil }
+        var hash = Hasher()
+        hash.combine(fields[7])
+        hash.combine(fields[4].lowercased())
+        return hash.finalize()
+    }
+    mutating func remember(_ tag: Int, for scope: String, at now: ContinuousClock.Instant = .now) {
+        entries[scope] = (tag,now)
+        if entries.count > 12, let oldest = entries.min(by: { $0.value.1 < $1.value.1 }) {
+            entries[oldest.key] = nil
+        }
+    }
+    mutating func preferred(_ sdp: String, for scope: String, at now: ContinuousClock.Instant = .now) -> String {
+        entries = entries.filter { now >= $0.value.1 && now - $0.value.1 < .seconds(600) }
+        guard let (tag,_) = entries[scope] else { return sdp }
+        var lines = sdp.components(separatedBy: "\r\n")
+        let slots = lines.indices.filter { lines[$0].hasPrefix("a=candidate:") }
+        guard let first = slots.first, let match = slots.first(where: { Self.tag(lines[$0]) == tag }),
+              first != match else { return sdp }
+        let preferred = lines[match]
+        var prior = lines[first]
+        lines[first] = preferred
+        for slot in slots.dropFirst() where slot <= match {
+            swap(&prior, &lines[slot])
+        }
+        return lines.joined(separator: "\r\n")
+    }
+}
+
 /// Optional N04 adapter: the policy around one WebRTC peer connection.
 /// The host owns one instance per peer connection and feeds it the events the
 /// SDK reports. A rejected event terminates this generation. Do not forward
@@ -86,6 +123,67 @@ final class DirectRTC {
     private var local: String?
     private var remote: String?
     private var revision: UInt64 = 0
+    private var mediaActive = false
+    private var sealed = false
+    private var loss: UInt64?
+    private var interruptions: UInt64 = 0
+    var pathGeneration: UInt64 { lock.withLock { interruptions } }
+    private var proof: UInt64?
+    // Diagnostic labels only. They neither carry endpoints nor authorize media.
+    var selectedTypes: [String] {
+        lock.withLock {
+            guard !sealed, connected, proof == revision, let local, let remote else { return [] }
+            return [local,remote].compactMap { candidate in
+                let parts = candidate.split(separator: " ")
+                guard parts.count >= 8, ["host","prflx","srflx"].contains(parts[7]) else { return nil }
+                return String(parts[7])
+            }
+        }
+    }
+    // Process-local hash, never a usable endpoint. Only a live SDK proof may seed it.
+    var provedInterface: Int? {
+        lock.withLock {
+            guard !sealed, connected, proof == revision, let local else { return nil }
+            return RecentInterfaces.tag(local)
+        }
+    }
+    // A new selection invalidates an already completed sample, even when
+    // ICE stayed connected and the delivery actor has not resumed yet.
+    private var selections: UInt64 = 0
+    var selectionGeneration: UInt64 { lock.withLock { selections } }
+
+    enum Recovery: Equatable { case normal, waiting, checking, ended }
+
+    // The deadline starts at the first SDK event, even if no frames arrive.
+    // Neither a new selected pair nor a repeated disconnect resets it.
+    private func recoveryLocked() -> Recovery {
+        if sealed { return .ended }
+        guard let loss else { return .normal }
+        let now = clock()
+        guard now >= loss, now - loss < 8_000_000_000 else {
+            closeLocked()
+            return .ended
+        }
+        return connected ? .checking : .waiting
+    }
+
+    var recovery: Recovery { lock.withLock { recoveryLocked() } }
+
+    func enableRecovery() -> Bool {
+        lock.withLock {
+            guard !sealed, connected, proof == revision else { return false }
+            mediaActive = true
+            return true
+        }
+    }
+
+    func finishRecovery() -> Bool {
+        lock.withLock {
+            guard recoveryLocked() == .checking, proof == revision else { return false }
+            loss = nil
+            return true
+        }
+    }
 
     /// - Parameters:
     ///   - clock: monotonic clock in nanoseconds. A clock that steps backwards
@@ -98,6 +196,20 @@ final class DirectRTC {
     }
 
     // MARK: - Local configuration
+
+    static func stunEndpoint(_ value: Any?) throws -> (host: String?, port: Int) {
+        guard let value else { return (nil, 0) }
+        guard let text = value as? String, text.utf8.count <= 264 else { throw Rejected("invalid-stun-endpoint") }
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "stun", let port = Int(parts[2]), String(port) == parts[2]
+        else { throw Rejected("invalid-stun-endpoint") }
+        let host = String(parts[1])
+        guard host == host.lowercased(), host != "home.arpa",
+              ![".local", ".localhost", ".internal", ".home.arpa"].contains(where: host.hasSuffix)
+        else { throw Rejected("invalid-stun-host") }
+        _ = try configuration(stunHost: host, port: port)
+        return (host, port)
+    }
 
     /// Local configuration only. Accept a DNS name, never a URL or credentials.
     /// No endpoint at all means no ICE servers; anything else must be a plain
@@ -181,6 +293,7 @@ final class DirectRTC {
         do {
             try gate.selected(local: local, remote: remote)
         } catch {
+            closeLocked()
             throw Rejected(Self.code(of: error))
         }
         if connected, gate.verifiedDirect {
@@ -194,6 +307,7 @@ final class DirectRTC {
     func state(_ state: IceConnectionState) {
         lock.lock()
         defer { lock.unlock() }
+        guard recoveryLocked() != .ended else { return }
         connected = state == .connected || state == .completed
         switch state {
         case .closed, .failed:
@@ -201,6 +315,10 @@ final class DirectRTC {
         case .connected, .completed:
             gate.pathReady()
         case .new, .checking, .disconnected:
+            if mediaActive && loss == nil {
+                loss = clock()
+                interruptions &+= 1
+            }
             invalidateLocked()
             gate.pathLost()
         }
@@ -214,12 +332,14 @@ final class DirectRTC {
     }
 
     private func closeLocked() {
+        sealed = true
         invalidateLocked()
         connected = false
         gate.close()
     }
 
     private func invalidateLocked() {
+        selections &+= 1
         revision &+= 1
         local = nil
         remote = nil
@@ -262,13 +382,31 @@ final class DirectRTC {
                         try self.gate.selected(local:a,remote:b)
                         self.local = a
                         self.remote = b
-                    } catch { self.closeLocked() }
+                    } catch {
+                        #if RTC_PEER_LOOP
+                        print("RTC failed to match selected rows to announced endpoints")
+                        #endif
+                        self.closeLocked()
+                    }
                 }
                 if self.connected, let local = self.local, let remote = self.remote,
                    self.gate.verifiedDirect {
                     ok = (now &- start) < self.statsWindow
                         && Self.matches(report, local: local, remote: remote)
-                    if !ok { self.closeLocked() }
+                    if !ok {
+                        #if RTC_PEER_LOOP
+                        if now &- start >= self.statsWindow { print("RTC statistics expired") }
+                        else if let (left,right) = Self.selectedRows(report) {
+                            print(Self.endpoint(left,local) ? "RTC remote selection mismatch" : "RTC local selection mismatch")
+                            let announced = localCandidates.contains { Self.recoverable(left,$0) }
+                                && remoteCandidates.contains { Self.recoverable(right,$0) }
+                            print(announced ? "RTC alternate announced pair" : "RTC no matching announced pair")
+                        } else { print("RTC selected rows unavailable") }
+                        #endif
+                        self.closeLocked()
+                    }
+                    else if self.recoveryLocked() == .ended { ok = false }
+                    else { self.proof = self.revision }
                 }
             }
             self.lock.unlock()

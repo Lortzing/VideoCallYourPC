@@ -760,11 +760,12 @@ public final class TrustedPeerStore: @unchecked Sendable {
     // MARK: 改名与连接时间
 
     @discardableResult
-    public func rename(peerID: String, to name: String) throws -> TrustedPeer {
+    public func rename(peerID: String, to name: String, pairedAtMs: Int64? = nil) throws -> TrustedPeer {
         try gate.withLock {
             try syncLocked()
             guard TrustedPeerRules.isValidName(name) else { throw TrustedPeerError.invalidName }
             let existing = try requireActiveLocked(peerID: peerID)
+            if let pairedAtMs, existing.pairedAtMs != pairedAtMs { throw TrustedPeerError.keyMismatch }
             guard existing.name != name else { return existing }
             let peer = TrustedPeer(peerID: existing.peerID, key: existing.key, name: name,
                                    pairedAtMs: existing.pairedAtMs,
@@ -779,7 +780,7 @@ public final class TrustedPeerStore: @unchecked Sendable {
 
     /// 记录一次身份验证通过的成功连接。时间不得早于配对时间和上一次记录。
     @discardableResult
-    public func noteConnected(peerID: String, key: DeviceKeyPublic, atMs: Int64) throws -> TrustedPeer {
+    public func noteConnected(peerID: String, key: DeviceKeyPublic, atMs: Int64, pairedAtMs: Int64? = nil) throws -> TrustedPeer {
         try gate.withLock {
             try syncLocked()
             if let owner = byFingerprint[key.fingerprint]?.peerID, owner != peerID {
@@ -787,6 +788,7 @@ public final class TrustedPeerStore: @unchecked Sendable {
             }
             let existing = try requireActiveLocked(peerID: peerID)
             guard existing.fingerprint == key.fingerprint else { throw TrustedPeerError.keyMismatch }
+            if let pairedAtMs, existing.pairedAtMs != pairedAtMs { throw TrustedPeerError.keyMismatch }
             guard TrustedPeerRules.isValidTimeMs(atMs), atMs >= existing.pairedAtMs,
                   atMs >= existing.lastConnectedAtMs ?? 0 else {
                 throw TrustedPeerError.invalidTime

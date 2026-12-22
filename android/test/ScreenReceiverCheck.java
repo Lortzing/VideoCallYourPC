@@ -265,6 +265,13 @@ public final class ScreenReceiverCheck {
     }
 
     public static void main(String[] args) throws Exception {
+        ScreenReceiver bg = new ScreenReceiver();
+        for (int i = 1; i <= 4; i++) {
+            deliver(bg, i, new byte[]{4});
+            byte[] receipt = i == 1 || i == 4 ? bg.displayed() : bg.backgroundReceipt(i == 3);
+            check(Arrays.equals(receipt, new byte[]{(byte)(i == 2 ? 0x13 : i == 3 ? 0x14 : 0x12),0,0,0,(byte)i}));
+        }
+        try { bg.backgroundReceipt(false); throw new AssertionError(); } catch (IOException expected) {}
         assembly();
         rejections();
         acknowledgement();

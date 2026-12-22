@@ -4,6 +4,8 @@ node_modules/
 .DS_Store
 *.key
 *.pem
+signal-owner.pub
+registrations.sqlite*
 VideoCallYourPC-*.zip
 
 .env
@@ -14,3 +16,9 @@ VideoCallYourPC-*.zip
 
 xcuserdata/
 *.xcworkspace/
+task-settings-v1.json
+__pycache__/
+acceptance.csv
+network.csv
+acceptance-*.csv
+network-*.csv

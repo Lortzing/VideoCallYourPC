@@ -17,6 +17,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -112,6 +114,10 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     public interface Listener {
         void onMessage(byte[] data, boolean binary);
 
+        /** Runs on the worker after a fresh path check, never on an SDK callback thread. */
+        default boolean permitResume() { return false; }
+        default void onPathChanged() {}
+
         /** code 与 Rejected.code() 取值相同。 */
         void onClosed(String code);
     }
@@ -148,6 +154,8 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     /** 排队等待核验的收包条数上限。 */
     static final int MAX_RECEIVE_QUEUE =
         (ScreenReceiver.MAX_FRAME_BYTES + ScreenReceiver.CHUNK_BYTES - 1) / ScreenReceiver.CHUNK_BYTES;
+    // One complete M reply may arrive in a burst alongside regular controls.
+    static final int MAX_TOOL_QUEUE = 32 + (ToolWire.MP3_LIMIT + 14999) / 15000;
     /** 排队等待核验的收包总字节上限。 */
     static final long MAX_RECEIVE_QUEUE_BYTES = 4L * 1024 * 1024;
 
@@ -161,6 +169,16 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     private final long negotiateNanos;
     private final long statsNanos;
     private final ExecutorService serial;
+    // The serial worker may itself be blocked on stats. Expiry must be independent.
+    private static final long GRACE = TimeUnit.SECONDS.toNanos(8);
+    private final ScheduledExecutorService timer;
+    private final LongSupplier clock;
+    private ScheduledFuture<?> expiry;
+    private long until;
+    private boolean connected;
+    private boolean checkingResume;
+    private long pathVersion;
+    private Waiter<Boolean> checking;
 
     private final Object lifecycle = new Object();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -171,6 +189,7 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     private final ArrayDeque<Packet> inbox = new ArrayDeque<Packet>();
     private final AtomicBoolean draining = new AtomicBoolean();
     private long inboxBytes;
+    private int queuedTools;
 
     private volatile State state = State.NEW;
     private volatile String closeCode;
@@ -208,9 +227,15 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
         this.configuration.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE;
         this.configuration.iceTransportsType = PeerConnection.IceTransportsType.ALL;
         this.gate = new DirectRTC(options.statsClock);
+        this.clock = options.statsClock;
         this.negotiateNanos = options.negotiateMillis * 1_000_000L;
         this.statsNanos = options.statsMillis * 1_000_000L;
         final int id = THREADS.incrementAndGet();
+        this.timer = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "direct-deadline-" + id);
+            thread.setDaemon(true);
+            return thread;
+        });
         this.serial = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "direct-peer-" + id);
             thread.setDaemon(true);
@@ -232,6 +257,8 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     public String closeCode() {
         return closeCode;
     }
+
+    String directPath() { return gate.verifiedTypes(); }
 
     /** Mac 声明的数据通道标签；尚未收到时为 null。 */
     public String channelLabel() {
@@ -257,9 +284,14 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
      * 通道尚未到达或尚未打开、SDK 暂时无法接收都只拒绝这一次，不结束会话。
      */
     public void send(byte[] data, boolean binary) {
+        send(data, binary, () -> true);
+    }
+
+    void send(byte[] data, boolean binary, java.util.function.BooleanSupplier valid) {
         if (data == null || data.length == 0 || data.length > MAX_RECEIVE_BYTES) throw new Rejected("invalid-data");
+        if (paused()) throw new Rejected("reconnecting");
         call(statsNanos, () -> {
-            deliver(data, binary);
+            deliver(data, binary, valid);
             return null;
         });
     }
@@ -414,6 +446,11 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     // MARK: - 传数据
 
     private boolean current() {
+        checkPath(false);
+        return true;
+    }
+
+    private long checkPath(boolean restoring) {
         if (state != State.ANSWERED) throw new Failure("unexpected-step", false);
         live();
         Connection pc = connection;
@@ -421,19 +458,41 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
         final Deadline deadline = new Deadline(statsNanos);
         Waiter<Boolean> waiter = new Waiter<Boolean>();
         // 与 DirectRTC.checkCurrent 相同：先建回调再请求统计，报告交给这个回调。
-        RTCStatsCollectorCallback callback = gate.statsCheck(localCandidates, remoteCandidates, waiter::complete);
-        pc.getStats(callback);
-        if (!Boolean.TRUE.equals(await(waiter, deadline))) throw new Failure("path-not-direct", true);
-        return true;
+        final RTCStatsCollectorCallback callback;
+        final long version;
+        synchronized (this) {
+            live();
+            if (paused() && (!restoring || !connected)) throw new Failure("reconnecting", false);
+            checking = waiter;
+            version = pathVersion;
+            callback = gate.statsCheck(localCandidates, remoteCandidates, waiter::complete);
+        }
+        boolean valid;
+        try {
+            pc.getStats(callback);
+            valid = Boolean.TRUE.equals(await(waiter, deadline));
+        } finally {
+            synchronized (this) { checking = null; }
+        }
+        synchronized (this) {
+            live();
+            if (paused() && version != pathVersion) throw new Failure("reconnecting", false);
+            if (!valid || version != pathVersion) throw new Failure("path-not-direct", true);
+        }
+        return version;
     }
 
-    private void deliver(byte[] data, boolean binary) {
+    private void deliver(byte[] data, boolean binary, java.util.function.BooleanSupplier valid) {
         if (state != State.ANSWERED) throw new Failure("unexpected-step", false);
         DataChannel dc = channel;
         if (dc == null) throw new Failure("no-channel", false);
         if (dc.state() != DataChannel.State.OPEN) throw new Failure("channel-not-open", false);
-        current();
-        if (closed.get() || channel != dc) throw new Failure(closeCode, true);
+        long version = checkPath(false);
+        synchronized (this) {
+            if (closed.get() || channel != dc) throw new Failure(closeCode, true);
+            if (paused() || pathVersion != version) throw new Failure("reconnecting", false);
+        }
+        if (!valid.getAsBoolean()) return;
         if (!dc.send(new DataChannel.Buffer(ByteBuffer.wrap(data.clone()), binary))) {
             throw new Failure("send-failed", false);
         }
@@ -452,13 +511,22 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
         ByteBuffer copy = buffer.data.duplicate();
         byte[] data = new byte[size];
         copy.get(data);
+        Packet packet = new Packet(data, buffer.binary);
+        if (packet.tool() && size > ToolWire.MAX_PACKET) {
+            close("receive-too-large");
+            return;
+        }
+        if (packet.source() && paused()) return;
         final boolean overflow;
         synchronized (inboxLock) {
             // 关闭后立即拒绝：不能把收包重新加回已清空的队列。
             if (closed.get()) return;
-            overflow = inbox.size() >= MAX_RECEIVE_QUEUE || inboxBytes + size > MAX_RECEIVE_QUEUE_BYTES;
+            // A maximum-size JPEG can arrive interleaved with bounded tool records.
+            overflow = (packet.tool() ? queuedTools >= MAX_TOOL_QUEUE : inbox.size() - queuedTools >= MAX_RECEIVE_QUEUE)
+                || inboxBytes + size > MAX_RECEIVE_QUEUE_BYTES;
             if (!overflow) {
-                inbox.addLast(new Packet(data, buffer.binary));
+                inbox.addLast(packet);
+                if (packet.tool()) queuedTools++;
                 inboxBytes += size;
             }
         }
@@ -470,6 +538,7 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     }
 
     private void scheduleDrain() {
+        if (closed.get() || paused()) return;
         if (!draining.compareAndSet(false, true)) return;
         try {
             serial.execute(this::drain);
@@ -481,14 +550,19 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
     /** 每次只核验并交付一条，交付后重新排队，让出发送和协商。 */
     private void drain() {
         try {
+            // Keep the head until the check commits. A disconnect must not drop
+            // a fragment or free queue capacity for an unbounded backlog.
+            synchronized (inboxLock) { if (inbox.isEmpty()) return; }
+            long version = checkPath(false);
             final Packet packet;
-            synchronized (inboxLock) {
-                packet = inbox.pollFirst();
-                if (packet != null) inboxBytes -= packet.data.length;
+            synchronized (this) {
+                if (closed.get() || paused() || version != pathVersion) return;
+                synchronized (inboxLock) {
+                    packet = inbox.removeFirst();
+                    if (packet.tool()) queuedTools--;
+                    inboxBytes -= packet.data.length;
+                }
             }
-            if (packet == null || closed.get()) return;
-            current();
-            if (closed.get()) return;
             Listener current = listener;
             if (current == null) return;
             try {
@@ -497,7 +571,7 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
                 close("listener-failed");
             }
         } catch (Failure failure) {
-            close(failure.code);
+            if (!"reconnecting".equals(failure.code)) close(failure.code);
         } catch (DirectICE.Rejected error) {
             close(error.code());
         } catch (RuntimeException error) {
@@ -572,7 +646,12 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
             closeCode = code;
             closed.set(true);
             state = State.CLOSED;
+            if (expiry != null) expiry.cancel(false);
+            expiry = null;
+            if (checking != null) checking.fail(code);
+            notifyAll();
         }
+        timer.shutdown();
         gate.close();
         signed.close();
         for (Waiter<?> waiter : pending) waiter.fail(code);
@@ -581,6 +660,7 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
         }
         synchronized (inboxLock) {
             inbox.clear();
+            queuedTools = 0;
             inboxBytes = 0;
         }
         serial.execute(this::cleanup);
@@ -621,17 +701,118 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
 
     // MARK: - SDK 事件
 
+    private synchronized boolean paused() { return expiry != null; }
+
+    /** Zero when transferable or closed. Observe the deadline even if the timer was delayed. */
+    long reconnectMillis() {
+        synchronized (this) {
+            if (!paused()) return 0;
+            long left = until - clock.getAsLong();
+            if (left > 0) return 1 + (left - 1) / 1_000_000L;
+        }
+        close("reconnect-timeout");
+        return 0;
+    }
+
+    /** Background screen reader only. Close and expiry wake it even if no packet arrives. */
+    synchronized void awaitResumed() throws InterruptedException {
+        while (paused()) wait();
+        if (closed.get()) throw new Rejected(closeCode);
+    }
+
+    private void pathChanged() {
+        Listener current = listener;
+        if (current != null) quiet(current::onPathChanged);
+    }
+
+    private synchronized void scheduleResume() {
+        if (closed.get() || !paused() || !connected || checkingResume) return;
+        checkingResume = true;
+        serial.execute(this::resume);
+    }
+
+    private void resume() {
+        try {
+            if (reconnectMillis() == 0) return;
+            long version = checkPath(true);
+            if (reconnectMillis() == 0) return;
+            Listener current = listener;
+            if (current == null || !current.permitResume()) {
+                close("revoked");
+                return;
+            }
+            synchronized (this) {
+                if (closed.get() || !connected || version != pathVersion) return;
+                if (until - clock.getAsLong() > 0) {
+                    expiry.cancel(false);
+                    expiry = null;
+                    notifyAll();
+                }
+            }
+            if (paused()) {
+                reconnectMillis();
+                return;
+            }
+            pathChanged();
+            scheduleDrain();
+        } catch (Failure failure) {
+            if (!"reconnecting".equals(failure.code)) close(failure.code);
+        } catch (RuntimeException error) {
+            close("resume-failed");
+        } finally {
+            synchronized (this) {
+                checkingResume = false;
+                scheduleResume();
+            }
+        }
+    }
+
     @Override
     public void onSignalingChange(PeerConnection.SignalingState state) {
         if (state == PeerConnection.SignalingState.CLOSED) close("closed");
     }
 
     @Override
-    public void onIceConnectionChange(PeerConnection.IceConnectionState state) {
-        if (closed.get()) return;
-        gate.state(state);
-        if (state == PeerConnection.IceConnectionState.FAILED) close("ice-failed");
-        else if (state == PeerConnection.IceConnectionState.CLOSED) close("closed");
+    public void onIceConnectionChange(PeerConnection.IceConnectionState ice) {
+        if (ice == null || ice == PeerConnection.IceConnectionState.FAILED) {
+            close("ice-failed");
+            return;
+        }
+        if (ice == PeerConnection.IceConnectionState.CLOSED) {
+            close("closed");
+            return;
+        }
+        boolean lost = false;
+        synchronized (this) {
+            if (closed.get()) return;
+            gate.state(ice);
+            boolean ready = ice == PeerConnection.IceConnectionState.CONNECTED
+                || ice == PeerConnection.IceConnectionState.COMPLETED;
+            if (!ready && connected && state == State.ANSWERED) {
+                pathVersion++;
+                if (!paused()) {
+                    lost = true;
+                    synchronized (inboxLock) {
+                        // Discard pending sound before any later path can resume.
+                        java.util.Iterator<Packet> pending = inbox.iterator();
+                        while (pending.hasNext()) {
+                            Packet item = pending.next();
+                            if (item.source()) {
+                                pending.remove();
+                                inboxBytes -= item.data.length;
+                                queuedTools--;
+                            }
+                        }
+                    }
+                    until = clock.getAsLong() + GRACE;
+                    expiry = timer.schedule(this::reconnectMillis, GRACE, TimeUnit.NANOSECONDS);
+                }
+                if (checking != null) checking.complete(false);
+            }
+            connected = ready;
+            scheduleResume();
+        }
+        if (lost) pathChanged();
     }
 
     @Override
@@ -661,7 +842,11 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
         if (closed.get() || state != State.ANSWERED) return;
         // 两份描述登记之前的事件无法评估：丢弃且不排队，之后只从新统计里恢复。
         try {
-            gate.selected(event);
+            synchronized (this) {
+                gate.selected(event);
+                pathVersion++;
+                if (paused() && checking != null) checking.complete(false);
+            }
         } catch (DirectICE.Rejected error) {
             close(error.code());
         }
@@ -746,6 +931,8 @@ public final class DirectPeer implements Closeable, PeerConnection.Observer {
             this.data = data;
             this.binary = binary;
         }
+        boolean tool() { return binary && data.length >= 2 && data[0] == 0x31; }
+        boolean source() { return tool() && data[1] == 'D'; }
     }
 
     private static final class Failure extends RuntimeException {

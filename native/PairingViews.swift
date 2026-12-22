@@ -47,8 +47,13 @@ struct StudioPalette {
             bgSurfaceAlt = Color(hex: 0x1D2128)
             bgStageDark = Color(hex: 0x07080A)
             borderDefault = Color(hex: 0x262B34)
+            #if os(macOS)
+            accentPrimary = Color(hex: 0x78B2FF)
+            accentSoft = Color(hex: 0x142F50)
+            #else
             accentPrimary = Color(hex: 0x22C993)
             accentSoft = Color(hex: 0x102B22)
+            #endif
             semanticAi = Color(hex: 0x60A5FA)
             semanticWarn = Color(hex: 0xF0A83C)
             warnSoft = Color(hex: 0x2C200E)
@@ -64,8 +69,13 @@ struct StudioPalette {
             bgSurfaceAlt = Color(hex: 0xEFF1F4)
             bgStageDark = Color(hex: 0x0D0F12)
             borderDefault = Color(hex: 0xDFE3E8)
+            #if os(macOS)
+            accentPrimary = Color(hex: 0x205DC9)
+            accentSoft = Color(hex: 0xE9F3FF)
+            #else
             accentPrimary = Color(hex: 0x0D9468)
             accentSoft = Color(hex: 0xE6F6F0)
+            #endif
             semanticAi = Color(hex: 0x2563EB)
             semanticWarn = Color(hex: 0xB96E0B)
             warnSoft = Color(hex: 0xFEF4E5)
@@ -90,7 +100,9 @@ enum PairingFormat {
     static let defaultPhoneName = "我的手机"
     static let defaultMacName = "我的 Mac"
     static let pairingLimitSeconds: TimeInterval = 120
-    static let pairedSuccessStatus = "配对完成，已加入设备列表"
+    static func pairingSucceeded(_ status: String) -> Bool {
+        status == "配对完成，已加入设备列表" || status == "配对完成，路由已保存"
+    }
 
     static func formatCode(_ code: String) -> String {
         let clean = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -464,29 +476,7 @@ struct StudioDangerSolidButtonStyle: ButtonStyle {
 
 #if os(macOS)
 
-enum MacSection: String, CaseIterable, Identifiable {
-    case trusted
-    case pair
-    case temp
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .trusted: return "可信手机"
-        case .pair: return "添加可信手机"
-        case .temp: return "临时连接"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .trusted: return "iphone.gen3"
-        case .pair: return "qrcode.viewfinder"
-        case .temp: return "display"
-        }
-    }
-}
+enum MacSection { case trusted, pair, temp, tasks }
 
 struct StudioQRCodeCard: View {
     let text: String
@@ -515,38 +505,134 @@ struct StudioQRCodeCard: View {
 }
 
 struct MacTrustedDevicesView: View {
+    private struct Change {
+        let peer: PairingController.Peer
+        let pair: StandbyGrant.Binding
+        let mode: StandbyGrant.Mode
+    }
+    @State private var pending: Change?
+    @State private var records: [String:StandbyGrant.Record] = [:]
+    @State private var review: AutoAnswerReviewSubject?
+    @State private var confirmingReview = false
+    @State private var grantNotice = ""
+    @State private var selected = Set<String>()
+
+    @ViewBuilder private var multiStandby: some View {
+        if !call.waitingIDs.isEmpty {
+            HStack {
+                Text(call.status)
+                Spacer()
+                Button("停止待机") { call.stop("已停止待机") }
+                    .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
+            }
+        } else if selectedPhone == nil && selected.count > 1 && call.available {
+            Button("为选中的 \(selected.count) 台手机开启待机") {
+                guard !callActive, selectedPhone == nil else { return }
+                standbyError = ""
+                call.witnessStandby()
+                grantNotice = call.startSelected(selected.sorted(), pairing: pairing) ? "" : call.message
+            }
+            .buttonStyle(StudioPrimaryButtonStyle(palette: palette, fullWidth: false))
+            .disabled(call.paused || callActive || review != nil || Call.pairedCallUnavailable != nil)
+        }
+    }
+
+    private func refreshGrants() {
+        guard !pairing.busy else { return }
+        records = [:]
+        review = nil
+        do {
+            for peer in pairing.peers {
+                let (grant, pair) = try pairing.screenGrant(for: peer.id)
+                if call.available { review = try grant.reviewSubject() }
+                records[peer.id] = try grant.preference(pair)
+            }
+        } catch { grantNotice = "无法核对设备授权，请检查可信记录" }
+    }
+
+    private func save(_ change: Change) {
+        defer { pending = nil; refreshGrants() }
+        do {
+            let (grant, pair) = try pairing.screenGrant(for: change.peer.id)
+            guard call.available, pair == change.pair else { throw StandbyGrant.Failure.changed }
+            try grant.configure(pair, mode: change.mode, confirmed: true)
+            grantNotice = ""
+        } catch { grantNotice = "授权未确认保存，请先检查配对和待机状态" }
+    }
+
+    private func grantControls(_ peer: PairingController.Peer) -> some View {
+        HStack {
+            if selectedPhone == peer.id {
+                Menu("接听方式") {
+                    ForEach(StandbyGrant.Mode.allCases, id: \.self) { mode in
+                        Button(mode.title) {
+                            do {
+                                let (_, pair) = try pairing.screenGrant(for: peer.id)
+                                let change = Change(peer: peer, pair: pair, mode: mode)
+                                if mode == .manual { save(change) } else { pending = change }
+                            } catch { grantNotice = "设备记录已变更，请刷新" }
+                        }
+                        .disabled(mode != .manual && Call.pairedCallUnavailable != nil)
+                    }
+                }
+                .fixedSize()
+                .disabled(callActive || review != nil)
+            }
+            if let item = records[peer.id] {
+                TimelineView(.periodic(from: .now, by: 1)) { clock in
+                    if let end = item.expiry {
+                        if clock.date >= end || clock.date < item.issued {
+                            Text("已过期 · 手动接听")
+                        } else {
+                            Text(item.mode == .once ? "自动接听 · 剩余 1 次" : "自动接听 · 不限次数")
+                            Text("至 \(end.formatted(date: .abbreviated, time: .standard))")
+                        }
+                    } else {
+                        Text("长期无人值守 · 仅主屏幕")
+                    }
+                }
+            } else {
+                Text("每次手动接听")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(palette.textSecondary)
+    }
     @ObservedObject var pairing: PairingController
-    let callActive: Bool
+    @ObservedObject var call: Call
+    @Binding var standbyError: String
     let palette: StudioPalette
+    let onStandby: (PairingController.Peer) -> Void
+    private var callActive: Bool { !call.available || pairing.busy }
     let onRefresh: () -> Void
-    let onGoPair: () -> Void
-    let onGoTemp: () -> Void
+    let selectedPhone: String?
+    let onSelectPhone: (String) -> Void
     let onRequestRevoke: (PairingController.Peer) -> Void
+    let onRevokeAll: () -> Void
+    @State private var revokeAll = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("可信手机")
-                            .font(.title2.weight(.bold))
-                            .foregroundStyle(palette.textPrimary)
-                        Text("已配对手机默认每次手动接听；撤销后立即生效，普通配对不会恢复已撤销记录。")
-                            .font(.subheadline)
-                            .foregroundStyle(palette.textSecondary)
+                if selectedPhone == nil && !pairing.peers.isEmpty {
+                    HStack {
+                        Label("手机 · \(pairing.peers.count)", systemImage: "iphone").font(.headline)
+                        Spacer()
+                        Button("刷新", action: onRefresh)
+                        Menu {
+                            Button("撤销全部可信手机", role: .destructive) { revokeAll = true }
+                                .disabled(pairing.busy)
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }.fixedSize().accessibilityLabel("设备管理")
                     }
-                    Spacer()
-                    Button("刷新", action: onRefresh)
-                        .buttonStyle(StudioTonalButtonStyle(palette: palette))
-                    Button {
-                        onGoPair()
-                    } label: {
-                        Label("添加可信手机", systemImage: "plus")
+                    .alert("撤销全部可信手机？", isPresented: $revokeAll) {
+                        Button("全部撤销", role: .destructive, action: onRevokeAll)
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("将结束当前通话或待机，撤销所有手机的配对和自动接听，停用关联任务。")
                     }
-                    .buttonStyle(StudioPrimaryButtonStyle(palette: palette, fullWidth: false))
-                    .disabled(callActive)
                 }
-
                 if !pairing.status.isEmpty {
                     let unsaved = PairingFormat.isUnsavedRevocation(pairing.status)
                     StudioStatusBanner(
@@ -558,28 +644,50 @@ struct MacTrustedDevicesView: View {
                     )
                 }
 
+                if pairing.canCleanOrphanRoutes {
+                    Button("重试清理失效路由") { pairing.cleanOrphanRoutes() }
+                }
+                if review != nil {
+                    StudioStatusBanner(message: "待机记录未关闭。请先检查其他实例并逐台复核设备和授权。",
+                        tone: .warn, palette: palette, actionTitle: "复核并重置", action: { confirmingReview = true })
+                }
+                multiStandby
+                if !grantNotice.isEmpty {
+                    StudioStatusBanner(message: grantNotice, tone: .warn, palette: palette)
+                }
+                if call.paused {
+                    StudioStatusBanner(message: "已暂停接收所有来电", tone: .warn, palette: palette,
+                        actionTitle: "恢复接收", action: { call.setPaused(false) })
+                } else if !standbyError.isEmpty {
+                    StudioStatusBanner(message: standbyError, tone: .warn, palette: palette)
+                } else if call.diagnostics.kind == .paired && call.waitingIDs.isEmpty {
+                    StudioStatusBanner(
+                        message: call.releasing ? "正在结束连接并下线…" : call.status,
+                        tone: call.offlineUnconfirmed ? .warn : PairingFormat.classifyTone(call.message),
+                        palette: palette
+                    )
+                }
+                if !pairing.peers.isEmpty, let unavailable = Call.pairedCallUnavailable {
+                    StudioStatusBanner(message: unavailable, tone: .neutral, palette: palette)
+                }
+
                 if pairing.peers.isEmpty {
-                    StudioCard(palette: palette) {
-                        StudioBadge(text: "尚未配对手机", tone: .neutral, palette: palette)
-                        Text("添加你的第一台可信手机")
-                            .font(.headline)
-                            .foregroundStyle(palette.textPrimary)
-                        Text("点击「添加可信手机」生成 VCP2 配对邀请，手机通过相册或粘贴导入后，两端核对六位安全码并分别确认保存。")
-                            .font(.subheadline)
+                    VStack(spacing: 14) {
+                        Image(systemName: "desktopcomputer.and.iphone")
+                            .font(.system(size: 44, weight: .light)).foregroundStyle(.blue)
+                        Text("连接你的手机").font(.title2.bold())
+                        Text("经常使用的手机，点右上角「添加手机」配对。\n只想试一次，点「临时连接」直接扫码。")
+                            .multilineTextAlignment(.center)
                             .foregroundStyle(palette.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 10) {
-                            Button("添加可信手机（VCP2）", action: onGoPair)
-                                .buttonStyle(StudioPrimaryButtonStyle(palette: palette, fullWidth: false))
-                                .disabled(callActive)
-                            Button("创建临时邀请（VC1）", action: onGoTemp)
-                                .buttonStyle(StudioTonalButtonStyle(palette: palette))
-                        }
-                        .padding(.top, 4)
+                        Button("刷新设备", action: onRefresh)
                     }
+                    .padding(28)
+                    .frame(maxWidth: .infinity, minHeight: 260)
+                    .background(LinearGradient(colors: [Color.blue.opacity(0.11), palette.bgSurface],
+                        startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 14))
                 } else {
                     VStack(spacing: 12) {
-                        ForEach(pairing.peers) { peer in
+                        ForEach(pairing.peers.filter { selectedPhone == nil || selectedPhone == $0.id }) { peer in
                             StudioCard(palette: palette) {
                                 HStack(alignment: .center, spacing: 12) {
                                     ZStack {
@@ -595,23 +703,64 @@ struct MacTrustedDevicesView: View {
                                             Text(peer.name)
                                                 .font(.headline)
                                                 .foregroundStyle(palette.textPrimary)
-                                            StudioBadge(text: "已记住 · 默认手动接听", tone: .accent, palette: palette)
+                                            StudioBadge(text: "已记住", tone: .accent, palette: palette)
                                         }
                                         HStack(spacing: 10) {
+                                            Text(peer.lastConnected).font(.caption)
                                             Text(PairingFormat.shortFingerprint(peer.id))
                                                 .font(.caption.monospaced())
                                                 .monospacedDigit()
                                                 .foregroundStyle(palette.textMuted)
-                                            Text("本机已保存可信配对关系；在线重拨将在下一批次接入。")
-                                                .font(.caption)
-                                                .foregroundStyle(palette.textSecondary)
                                         }
                                     }
                                     Spacer()
-                                    Button("撤销") {
-                                        onRequestRevoke(peer)
+                                    if selectedPhone == nil {
+                                        Button { onSelectPhone(peer.id) } label: {
+                                            Label("设备详情", systemImage: "chevron.right")
+                                        }.buttonStyle(.borderless)
+                                    } else {
+                                        if call.available { PeerRename(pairing: pairing, peer: peer) }
+                                        Button("撤销", role: .destructive) { onRequestRevoke(peer) }
+                                            .disabled(pairing.busy)
+                                            .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
                                     }
-                                    .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
+                                }
+                                if call.available {
+                                    Button("开启待机") { onStandby(peer) }
+                                        .buttonStyle(StudioPrimaryButtonStyle(palette: palette, fullWidth: false))
+                                        .disabled(callActive || call.paused || Call.pairedCallUnavailable != nil)
+                                }
+                                if selectedPhone == nil && pairing.peers.count > 1 && call.available {
+                                    Toggle("选入多设备待机", isOn: Binding(
+                                        get: { selected.contains(peer.id) },
+                                        set: { yes in
+                                            if yes { selected.insert(peer.id) } else { selected.remove(peer.id) }
+                                        }))
+                                        .disabled(pairing.busy || Call.pairedCallUnavailable != nil ||
+                                                  (selected.count >= 12 && !selected.contains(peer.id)))
+                                }
+                                if call.available { grantControls(peer) }
+                                if selectedPhone == peer.id && (call.available || call.pairedPeerID == peer.id) {
+                                    MacVoiceControls(call: call, scope: pairing.toolScope(peer.id), trusted: true)
+                                }
+                                if selectedPhone == peer.id && call.pairedPeerID == peer.id && call.phase != .idle {
+                                    if call.phase == .ringing {
+                                        HStack(spacing: 10) {
+                                            Button(call.answerTitle) { call.accept() }
+                                                .buttonStyle(StudioPrimaryButtonStyle(palette: palette))
+                                            Button("选择窗口接听") { call.chooseWindow() }
+                                                .buttonStyle(StudioTonalButtonStyle(palette: palette))
+                                            Button("拒绝") { call.stop("已拒接") }
+                                                .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
+                                        }
+                                    } else if call.phase == .sharing {
+                                        MacInCallTools(palette: palette) { call.stop("已挂断") }
+                                    } else {
+                                        Button("停止待机") {
+                                            call.stop("已停止待机")
+                                        }
+                                        .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
+                                    }
                                 }
                             }
                         }
@@ -621,6 +770,77 @@ struct MacTrustedDevicesView: View {
             .padding(24)
         }
         .background(palette.bgCanvas)
+        .onAppear { refreshGrants() }
+        .onChange(of: pairing.peers) { before, after in
+            // A rename or a successful frame does not change the trusted identity.
+            selected = selected.filter { id in
+                guard let prior = before.first(where: { $0.id == id }) else { return false }
+                return after.contains { $0.id == id && $0.pairedAtMs == prior.pairedAtMs }
+            }
+            refreshGrants()
+        }
+        .onChange(of: pairing.busy) { _, _ in refreshGrants() }
+        .onChange(of: call.phase) { _, _ in refreshGrants() }
+        .onChange(of: call.releasing) { _, _ in refreshGrants() }
+        .alert("确认自动接听并共享主屏幕？", isPresented: Binding(
+            get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending
+        ) { change in
+            Button("确认授权") { save(change) }
+            Button("取消", role: .cancel) { pending = nil }
+        } message: { change in
+            Text("「\(change.peer.name)」· \(PairingFormat.shortFingerprint(change.peer.id))\n\(change.mode.title)。来电时将自动共享整个主屏幕。手机语音与 Skydive 按该设备的独立授权执行。\n" +
+                (change.mode == .longTerm ? "此授权在正常重启后仍有效，直到改回手动或撤销设备。" : "到期或退出应用后恢复手动接听。"))
+        }
+        .alert("已复核全部可信手机和授权？", isPresented: $confirmingReview, presenting: review) { subject in
+            Button("已复核，全部改为手动", role: .destructive) {
+                do {
+                    guard call.available, let peer = pairing.peers.first else { throw StandbyGrant.Failure.changed }
+                    let (grant, _) = try pairing.screenGrant(for: peer.id)
+                    try grant.resetAfterReview(.init(subject: subject, devicesReverified: true, authorizationsReverified: true))
+                    grantNotice = ""
+                } catch { grantNotice = "无法重置，请检查其他待机实例和可信记录" }
+                refreshGrants()
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("清除所有手机的自动接听授权，保留设备配对。请确认已逐台核对，并撤销不再信任的设备。")
+        }
+    }
+}
+
+private struct MacListeningAddress: View {
+    @Binding var address: String
+    let addresses: [LocalAddress]
+    let automatic: LocalAddress?
+    let port: Int
+    let palette: StudioPalette
+    let refresh: () -> Void
+
+    private var summary: String {
+        if !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "已手动指定地址" }
+        return automatic == nil ? "未找到局域网地址，请刷新或手动选择" : "自动选择局域网地址"
+    }
+
+    var body: some View {
+        DisclosureGroup(summary) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Menu("选择本机地址") {
+                        Button("自动选择") { address = ""; refresh() }
+                        ForEach(addresses) { item in
+                            Button(item.label) { address = item.address }
+                        }
+                    }
+                    Button("刷新地址", action: refresh)
+                        .buttonStyle(StudioTonalButtonStyle(palette: palette))
+                }
+                StudioFieldBox(label: "本机监听地址（TCP \(port)）", palette: palette) {
+                    TextField(automatic?.label ?? "本机 IPv4 或 IPv6 地址", text: $address)
+                }
+                Text("清空后自动选择。跨网直连可手动指定可达的 IPv4 或 IPv6 地址。")
+                    .font(.caption).foregroundStyle(palette.textSecondary)
+            }
+        }
     }
 }
 
@@ -628,7 +848,9 @@ struct MacPairingView: View {
     @ObservedObject var pairing: PairingController
     @Binding var address: String
     @Binding var peerName: String
+    @Binding var repair: PairingController.Peer?
     let addresses: [LocalAddress]
+    let automaticAddress: LocalAddress?
     let activePairName: String
     let pairingStartedAt: Date?
     let copiedFeedback: Bool
@@ -667,10 +889,10 @@ struct MacPairingView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("添加可信手机（VCP2）")
+                    Text("添加可信手机")
                         .font(.title2.weight(.bold))
                         .foregroundStyle(palette.textPrimary)
-                    Text("仅用于首次设备配对，与临时一次性连接（VC1）严格隔离。两分钟总期限包含人工核对六位安全码。")
+                    Text("扫码后，请在两分钟内核对两端的六位安全码并确认保存。")
                         .font(.subheadline)
                         .foregroundStyle(palette.textSecondary)
                 }
@@ -697,6 +919,7 @@ struct MacPairingView: View {
                     }
 
                     StudioCard(palette: palette) {
+                        RepairPicker(pairing: pairing, selection: $repair, name: $peerName)
                         StudioFieldBox(label: "手机备注名称（最多 \(TrustedPeerRules.maxNameLength) 字）", palette: palette) {
                             TextField("例如：我的手机", text: $peerName)
                         }
@@ -706,41 +929,12 @@ struct MacPairingView: View {
                                 .foregroundStyle(palette.semanticWarn)
                         }
 
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("本机监听地址（TCP 18945）")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(palette.textSecondary)
-                                Spacer()
-                                Menu("选择本机地址") {
-                                    ForEach(addresses) { item in
-                                        Button(item.label) { address = item.address }
-                                    }
-                                }
-                                .disabled(addresses.isEmpty)
-                                Button("刷新地址", action: onRefreshAddresses)
-                                    .buttonStyle(StudioTonalButtonStyle(palette: palette))
-                            }
-                            TextField("本机私网或全局单播 IPv4 / IPv6 地址", text: $address)
-                                .textFieldStyle(.plain)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(
-                                    RoundedRectangle(cornerRadius: controlCornerRadius, style: .continuous)
-                                        .fill(palette.bgSurfaceAlt)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: controlCornerRadius, style: .continuous)
-                                        .stroke(palette.borderDefault, lineWidth: 1)
-                                )
-                            Text("不同网络优先尝试可达的全局 IPv6；私网地址通常仅限同一网络。回环与链路本地地址会被拒绝。")
-                                .font(.caption)
-                                .foregroundStyle(palette.textSecondary)
-                        }
+                        MacListeningAddress(address: $address, addresses: addresses,
+                            automatic: automaticAddress, port: 18945, palette: palette, refresh: onRefreshAddresses)
 
-                        Button("生成配对邀请（VCP2）", action: onStartListen)
+                        Button("生成配对二维码", action: onStartListen)
                             .buttonStyle(StudioPrimaryButtonStyle(palette: palette))
-                            .disabled(trimmedAddress.isEmpty || !nameValid)
+                            .disabled((trimmedAddress.isEmpty && automaticAddress == nil) || !nameValid)
                             .padding(.top, 4)
                     }
                 } else {
@@ -775,7 +969,7 @@ struct MacPairingView: View {
                             }
                         } else if isListeningReady {
                             HStack {
-                                StudioBadge(text: "监听就绪 · VCP2", tone: .accent, palette: palette)
+                                StudioBadge(text: "等待手机扫码", tone: .accent, palette: palette)
                                 Spacer()
                                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
                                     Text("剩余 \(PairingFormat.formatCountdown(since: pairingStartedAt, now: context.date))")
@@ -798,7 +992,7 @@ struct MacPairingView: View {
                                     Text("手机导入方式")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(palette.textPrimary)
-                                    Text("1. 将二维码截图或复制的 VCP2 邀请通过可信渠道发送给自己的手机。\n2. 手机在「配对电脑」页通过相册或粘贴导入并点击「开始配对」。\n3. 两端核对六位安全码一致后再分别确认保存。")
+                                    Text("1. 手机在「配对电脑」页扫码、从相册导入或粘贴 VCP2 邀请。\n2. 核对邀请和备注后点击「开始配对」。\n3. 两端核对六位安全码一致后再分别确认保存。")
                                         .font(.caption)
                                         .foregroundStyle(palette.textSecondary)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -857,6 +1051,7 @@ struct MacTempCallView: View {
     @ObservedObject var call: Call
     @Binding var address: String
     let addresses: [LocalAddress]
+    let automaticAddress: LocalAddress?
     let pairingBusy: Bool
     let copiedFeedback: Bool
     let palette: StudioPalette
@@ -865,35 +1060,25 @@ struct MacTempCallView: View {
     let onCopyInvitation: () -> Void
     let onAccept: () -> Void
     let onStop: () -> Void
+    let onGoTrusted: () -> Void
     let onGoPair: () -> Void
 
     private var trimmedAddress: String {
         address.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var phaseBadge: (String, StatusTone) {
-        switch call.phase {
-        case .idle: return ("空闲", .neutral)
-        case .connecting: return ("正在准备直连", .neutral)
-        case .waiting: return ("等待手机直连 · VC1", .accent)
-        case .ringing: return ("临时来电 · 陌生设备", .warn)
-        case .sharing: return ("正在共享主屏幕", .accent)
-        }
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("临时一次性连接（VC1）")
-                        .font(.title2.weight(.bold))
-                        .foregroundStyle(palette.textPrimary)
-                    Text("仅本次手动接听并共享主屏幕，不记住设备，也不会创建或修改本机配对身份。")
-                        .font(.subheadline)
+                if call.phase == .idle {
+                    Text("只连接一次，不保存手机。接听时可选显示器或指定窗口。")
                         .foregroundStyle(palette.textSecondary)
                 }
 
-                if pairingBusy {
+                if call.diagnostics.kind == .paired && !call.available {
+                    StudioStatusBanner(message: "当前正在处理可信手机的连接", tone: .neutral,
+                                       palette: palette, actionTitle: "前往可信手机", action: onGoTrusted)
+                } else if pairingBusy {
                     StudioCard(palette: palette) {
                         StudioBadge(text: "正在进行设备配对", tone: .warn, palette: palette)
                         Text("当前正在进行 VCP2 配对，请先完成或取消配对后再创建临时邀请。")
@@ -903,7 +1088,10 @@ struct MacTempCallView: View {
                             .buttonStyle(StudioTonalButtonStyle(palette: palette))
                     }
                 } else if call.phase == .idle {
-                    if !call.message.isEmpty && call.message != "尚未连接" {
+                    if call.paused {
+                        StudioStatusBanner(message: "已暂停接收所有来电", tone: .warn, palette: palette,
+                                           actionTitle: "恢复接收", action: { call.setPaused(false) })
+                    } else if call.diagnostics.kind != .paired && !call.message.isEmpty && call.message != "尚未连接" {
                         StudioStatusBanner(
                             message: call.message,
                             tone: PairingFormat.classifyTone(call.message),
@@ -912,48 +1100,18 @@ struct MacTempCallView: View {
                     }
 
                     StudioCard(palette: palette) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("本机监听地址（TCP 18944）")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(palette.textSecondary)
-                                Spacer()
-                                Menu("选择本机地址") {
-                                    ForEach(addresses) { item in
-                                        Button(item.label) { address = item.address }
-                                    }
-                                }
-                                .disabled(addresses.isEmpty)
-                                Button("刷新地址", action: onRefreshAddresses)
-                                    .buttonStyle(StudioTonalButtonStyle(palette: palette))
-                            }
-                            TextField("本机可达的 IPv4 或 IPv6 地址", text: $address)
-                                .textFieldStyle(.plain)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(
-                                    RoundedRectangle(cornerRadius: controlCornerRadius, style: .continuous)
-                                        .fill(palette.bgSurfaceAlt)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: controlCornerRadius, style: .continuous)
-                                        .stroke(palette.borderDefault, lineWidth: 1)
-                                )
-                            Text("不同网络优先尝试可达的全局 IPv6；私网地址通常仅限同一网络。邀请两分钟内有效，接听前不采集屏幕。")
-                                .font(.caption)
-                                .foregroundStyle(palette.textSecondary)
-                        }
+                        MacListeningAddress(address: $address, addresses: addresses,
+                            automatic: automaticAddress, port: 18944, palette: palette, refresh: onRefreshAddresses)
 
-                        Button("创建一次性邀请（VC1）", action: onStartHost)
+                        Button("生成临时二维码", action: onStartHost)
                             .buttonStyle(StudioPrimaryButtonStyle(palette: palette))
-                            .disabled(trimmedAddress.isEmpty)
+                            .disabled(call.paused || !call.available || (trimmedAddress.isEmpty && automaticAddress == nil))
                     }
                 } else {
                     StudioCard(palette: palette) {
-                        StudioBadge(text: phaseBadge.0, tone: phaseBadge.1, palette: palette)
-                        Text(call.message)
-                            .font(.headline)
-                            .foregroundStyle(palette.textPrimary)
+                        if call.phase != .sharing {
+                            Text(call.status).font(.headline).foregroundStyle(palette.textPrimary)
+                        }
 
                         if !call.invitation.isEmpty {
                             HStack(alignment: .top, spacing: 20) {
@@ -983,25 +1141,30 @@ struct MacTempCallView: View {
                         }
 
                         if call.phase == .ringing {
+                            MacVoiceControls(call: call, scope: nil, trusted: false)
                             StudioStatusBanner(
-                                message: "陌生设备通过临时邀请请求查看整个主屏幕。确认接听前不会开始录屏。",
+                                message: "陌生设备通过临时邀请请求查看屏幕。确认接听前不会开始录屏。",
                                 tone: .warn,
                                 palette: palette
                             )
                             HStack(spacing: 10) {
-                                Button("接听并共享主屏幕", action: onAccept)
+                                Button(call.answerTitle, action: onAccept)
                                     .buttonStyle(StudioPrimaryButtonStyle(palette: palette))
+                                Button("选择窗口接听") { call.chooseWindow() }
+                                    .buttonStyle(StudioTonalButtonStyle(palette: palette))
                                 Button("拒绝", action: onStop)
                                     .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
                             }
                         } else {
                             if call.phase == .sharing {
-                                Text("仅共享画面 · 不传声音 · 无键鼠控制。锁屏、休眠或权限变更时将立即停止共享。")
+                                MacVoiceControls(call: call, scope: nil, trusted: false)
+                                Text("无键鼠控制。锁屏、休眠或权限变更时将立即停止共享。")
                                     .font(.caption)
                                     .foregroundStyle(palette.textSecondary)
                             }
-                            Button("结束连接", action: onStop)
-                                .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
+                            if call.phase == .sharing {
+                                MacInCallTools(palette: palette, stop: onStop)
+                            }
                         }
                     }
                 }
@@ -1027,21 +1190,49 @@ enum IOSTab: String, CaseIterable, Identifiable {
 }
 
 struct IOSHomeTabView: View {
-    let peers: [PairingController.Peer]
+    @ObservedObject var pairing: PairingController
+    let canCall: Bool
+    let onCall: (PairingController.Peer) -> Void
     let palette: StudioPalette
     let onGoPair: () -> Void
     let onGoTemp: () -> Void
     let onRequestForget: (PairingController.Peer) -> Void
+    let onForgetAll: () -> Void
+    @State private var forgetAll = false
+    @State private var refreshID = UUID()
+    @State private var results = [PairingController.Peer: PeerReachability]()
+    private var peers: [PairingController.Peer] { pairing.peers }
+    private struct Query: Equatable {
+        let peers: [PairingController.Peer]
+        let refresh: UUID
+    }
+    private var query: Query { Query(peers: canCall && pairing.toolRecordsReady ? peers : [], refresh: refreshID) }
+
+    private func lookup(_ request: Query) async {
+        results.removeAll()
+        guard case .endpoint = PairingController.configuredEndpoint(PairingController.packagedEndpoint()) else { return }
+        // Serial, cancellable, one lookup per visible device. No polling loop.
+        for peer in request.peers.sorted(by: { ($0.lastConnectedAtMs ?? 0) > ($1.lastConnectedAtMs ?? 0) }) {
+            guard !Task.isCancelled, let dep = pairing.callDependencies(for: peer.id) else { return }
+            let result = await PeerReachability.query(peer, dependencies: dep)
+            guard !Task.isCancelled, request == query else { return }
+            results[peer] = result
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if peers.isEmpty {
                 StudioCard(palette: palette) {
+                    if pairing.canCleanOrphanRoutes {
+                        Text(pairing.status)
+                        Button("重试清理失效路由") { pairing.cleanOrphanRoutes() }
+                    }
                     StudioBadge(text: "尚未配对电脑", tone: .neutral, palette: palette)
                     Text("添加你的第一台 Mac")
                         .font(.title3.weight(.bold))
                         .foregroundStyle(palette.textPrimary)
-                    Text("在 Mac 端发起「添加可信手机」后，通过相册二维码或粘贴 VCP2 邀请完成双向六位码核对。配对完成后默认每次手动接听。")
+                    Text("在 Mac 端发起「添加可信手机」后，通过扫码、相册或粘贴 VCP2 邀请完成双向六位码核对。配对完成后默认每次手动接听。")
                         .font(.subheadline)
                         .foregroundStyle(palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1052,6 +1243,15 @@ struct IOSHomeTabView: View {
                         .buttonStyle(StudioTonalButtonStyle(palette: palette, fullWidth: true))
                 }
             } else {
+                HStack {
+                    Button("刷新状态") { pairing.refresh(); refreshID = UUID() }
+                    Spacer()
+                    Button("全部忘记", role: .destructive) { forgetAll = true }
+                        .alert("忘记所有电脑？", isPresented: $forgetAll) {
+                            Button("全部忘记", role: .destructive, action: onForgetAll)
+                            Button("取消", role: .cancel) {}
+                        } message: { Text("将移除本机所有电脑配对和收件箱，重新连接需双方重新配对。") }
+                }.disabled(!canCall)
                 if peers.count == 1, let hero = peers.first {
                     peerCard(hero, isHero: true)
                 } else {
@@ -1073,6 +1273,7 @@ struct IOSHomeTabView: View {
                 .padding(.top, 2)
             }
         }
+        .task(id: query) { await lookup(query) }
     }
 
     @ViewBuilder
@@ -1091,26 +1292,31 @@ struct IOSHomeTabView: View {
                 .font(isHero ? .title2.weight(.bold) : .headline)
                 .foregroundStyle(palette.textPrimary)
 
-            Text("已完成本机可信登记；在线重拨尚未接入，当前仅保存配对关系，如需立即查看屏幕请使用临时连接。")
-                .font(.caption)
-                .foregroundStyle(palette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Text(peer.lastConnected).font(.caption).foregroundStyle(palette.textSecondary)
+                Spacer()
+                PeerRename(pairing: pairing, peer: peer).disabled(!canCall)
+            }
+            if let result = results[peer] {
+                TimelineView(.periodic(from: .now, by: 1)) { clock in
+                    Text(result.message(at: clock.date)).font(.caption).foregroundStyle(palette.textSecondary)
+                }
+            } else if Call.pairedCallUnavailable == nil {
+                Text(pairing.toolRecordsReady ? "正在查询登记状态…" : "本机配对记录暂不可用")
+                    .font(.caption).foregroundStyle(palette.textSecondary)
+            }
+            if let unavailable = Call.pairedCallUnavailable {
+                Text(unavailable).font(.caption).foregroundStyle(palette.textSecondary)
+            }
 
             HStack(spacing: 10) {
-                if isHero {
-                    Button("临时连接（VC1）", action: onGoTemp)
-                        .buttonStyle(StudioPrimaryButtonStyle(palette: palette))
-                    Button("忘记") {
-                        onRequestForget(peer)
-                    }
+                Button("呼叫 Mac") { onCall(peer) }
+                    .buttonStyle(StudioPrimaryButtonStyle(palette: palette))
+                    .accessibilityLabel("呼叫 " + peer.name)
+                    .disabled(!canCall || !pairing.toolRecordsReady || Call.pairedCallUnavailable != nil)
+                Button("忘记") { onRequestForget(peer) }
                     .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
-                } else {
-                    Spacer()
-                    Button("忘记这台电脑") {
-                        onRequestForget(peer)
-                    }
-                    .buttonStyle(StudioDangerOutlineButtonStyle(palette: palette))
-                }
+                    .disabled(!canCall)
             }
             .padding(.top, 2)
         }
@@ -1121,6 +1327,8 @@ struct IOSPairingTabView: View {
     @ObservedObject var pairing: PairingController
     @Binding var pairName: String
     @Binding var pairInvite: String
+    @Binding var repair: PairingController.Peer?
+    let onScan: () -> Void
     @Binding var pickedPhoto: PhotosPickerItem?
     let activePairName: String
     let decoding: Bool
@@ -1201,6 +1409,7 @@ struct IOSPairingTabView: View {
                     .foregroundStyle(palette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                RepairPicker(pairing: pairing, selection: $repair, name: $pairName)
                 StudioFieldBox(label: "电脑备注", palette: palette) {
                     TextField("例如：我的 Mac", text: $pairName)
                 }
@@ -1225,6 +1434,8 @@ struct IOSPairingTabView: View {
                     )
                 }
 
+                Button("扫码导入", action: onScan)
+                    .buttonStyle(StudioTonalButtonStyle(palette: palette, fullWidth: true)).disabled(!canInteract)
                 HStack(spacing: 10) {
                     PhotosPicker(selection: $pickedPhoto, matching: .images) {
                         Label(decoding ? "正在识别…" : "从相册导入", systemImage: "photo.on.rectangle")
@@ -1266,6 +1477,7 @@ struct IOSPairingTabView: View {
 
 struct IOSTempCallTabView: View {
     @Binding var tempInvite: String
+    let onScan: () -> Void
     @Binding var pickedPhoto: PhotosPickerItem?
     let decoding: Bool
     let canInteract: Bool
@@ -1307,6 +1519,8 @@ struct IOSTempCallTabView: View {
                 )
             }
 
+            Button("扫码导入", action: onScan)
+                .buttonStyle(StudioTonalButtonStyle(palette: palette, fullWidth: true)).disabled(!canInteract)
             HStack(spacing: 10) {
                 PhotosPicker(selection: $pickedPhoto, matching: .images) {
                     Label(decoding ? "正在识别…" : "从相册导入", systemImage: "photo.on.rectangle")
@@ -1346,6 +1560,7 @@ struct IOSTempCallTabView: View {
 }
 
 struct IOSCallStageView: View {
+    @EnvironmentObject private var phone: PhoneTools
     @ObservedObject var call: Call
     let onHangup: () -> Void
 
@@ -1382,7 +1597,7 @@ struct IOSCallStageView: View {
                 Circle()
                     .fill(stagePalette.accentPrimary)
                     .frame(width: 8, height: 8)
-                Text(call.message)
+                Text(call.status)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(stagePalette.textPrimary)
                     .lineLimit(1)
@@ -1400,12 +1615,13 @@ struct IOSCallStageView: View {
             stageCanvas
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            PhoneToolBar(phone: phone, vertical: false)
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("加密直连 · Mac 主屏幕")
+                    Text("加密直连 · Mac 共享画面")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(stagePalette.textPrimary)
-                    Text("仅共享画面 · 双击可放大查看")
+                    Text("双击可放大查看")
                         .font(.caption)
                         .foregroundStyle(stagePalette.textSecondary)
                 }
@@ -1441,7 +1657,7 @@ struct IOSCallStageView: View {
                     Circle()
                         .fill(stagePalette.accentPrimary)
                         .frame(width: 8, height: 8)
-                    Text(call.message)
+                    Text(call.status)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(stagePalette.textPrimary)
                         .multilineTextAlignment(.center)
@@ -1453,6 +1669,7 @@ struct IOSCallStageView: View {
                             .buttonStyle(.plain)
                     }
                     Spacer(minLength: 8)
+                    PhoneToolBar(phone: phone, vertical: true)
                     Button("挂断", action: onHangup)
                         .buttonStyle(StudioDangerSolidButtonStyle(palette: stagePalette, fullWidth: true))
                 }
@@ -1479,7 +1696,10 @@ struct IOSCallStageView: View {
                     .scaledToFit()
                     .scaleEffect(zoomScale)
                     .offset(panOffset)
-                    .accessibilityLabel("Mac 主屏幕")
+                    .accessibilityLabel("Mac 共享画面")
+                    .onChange(of: ObjectIdentifier(image), initial: true) { _, _ in
+                        call.imageApplied(image)
+                    }
                     .gesture(
                         MagnificationGesture()
                             .onChanged { value in
@@ -1525,7 +1745,7 @@ struct IOSCallStageView: View {
                 VStack(spacing: 12) {
                     ProgressView()
                         .tint(stagePalette.accentPrimary)
-                    Text(call.message)
+                    Text(call.status)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(stagePalette.textPrimary)
                         .multilineTextAlignment(.center)

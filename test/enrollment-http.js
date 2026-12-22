@@ -1,10 +1,38 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {generateKeyPairSync,randomBytes,sign} from 'node:crypto'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+import {spawn} from 'node:child_process'
+import {once} from 'node:events'
 import {listenLocal} from '../direct/rendezvous.js'
 import {PROTOCOL,signingInput} from '../direct/signed-session.js'
 import {enrollMessage,ENROLL_TTL_MS} from '../direct/enrollment.js'
 import {client} from './rendezvous-client.js'
+
+test('only the Mac can retire its exact live registration, with short expiry and no replay',async t=>{
+ const {server}=await setup(t)
+ const op='retire-route'
+ const signDrop=(session,options={},expiresAt=46000)=>({op,packet:packet({session,expiresAt},'retire',
+  {pair:pairOf(phone),body:Buffer.from('vcdirect-retire/1'),...options})})
+ const first=(await enroll(server)).macPoll.body.route
+ const otherRoute=(await enroll(server,other)).macPoll.body.route
+ const old=signDrop(first)
+ const next=(await enroll(server)).macPoll.body.route
+ refused(await post(server.url,old))
+ for(const bad of [signDrop(next,{signer:phone}),signDrop(next,{pair:pairOf(other)}),
+  signDrop(next,{body:Buffer.from('vcdirect-presence/1/offline')}),
+  signDrop(next,{},1000), signDrop(next,{},61001),{...signDrop(next),extra:true}])
+  refused(await post(server.url,bad))
+ const p=legacy(server.url,next)
+ assert.equal((await p.presence('register')).online,true)
+ const valid=signDrop(next)
+ assert.deepEqual(await post(server.url,valid),{status:200,body:{retired:true}})
+ refused(await post(server.url,valid))
+ await assert.rejects(p.presence('lookup'),/rejected/)
+ assert.equal((await legacy(server.url,otherRoute,other).presence('register')).online,true)
+})
 
 // IPv4 loopback checks for the enroll-only rendezvous mode. The server listens
 // on 127.0.0.1 with an injected clock and ephemeral software keys: no external
@@ -54,7 +82,7 @@ function legacy(url,route,device=phone){
  const c=client(url,route)
  const send=(action,ticket,message,who=ticket.role==='mac'?mac:device)=>
   c.deliver(action,ticket,message,sign('sha256',signingInput({...ticket,message,...pairOf(device)}),who.privateKey))
- return {challenge:operation=>c.challenge(operation),
+ return {challenge:operation=>c.challenge(operation),send,
   presence:async operation=>send('presence',await c.challenge(operation),Buffer.from('vcdirect-presence/1/'+operation))}
 }
 
@@ -69,6 +97,100 @@ function refused(result){
  assert.equal(result.status,400)
  assert.match(result.body.error,REJECTED)
 }
+
+test('a new service process accepts the existing pair but has no call or lease',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'vc-process-'))
+ let child,exit
+ async function launch(){
+  child=spawn(process.execPath,['test/rtc-service.js','--enroll','--registry',directory],
+   {stdio:['pipe','pipe','ignore']})
+  exit=once(child,'exit')
+  child.stdin.write(mac.raw)
+  let line=''
+  for await(const chunk of child.stdout){
+   line+=chunk.toString('ascii')
+   if(line.includes('\n')||line.length>64)break
+  }
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d{1,5}\/v1\n$/.test(line),'local bootstrap')
+  return {url:line.trim()}
+ }
+ async function shutdown(){
+  if(!child)return
+  child.stdin.end()
+  const [code]=await exit
+  child=null
+  assert.ok(code===0,'service process stopped cleanly')
+ }
+ t.after(async()=>{
+  try{await shutdown()}finally{rmSync(directory,{recursive:true,force:true})}
+ })
+ const first=await launch()
+ const registration=await enroll(first)
+ const id=registration.macPoll.body.route
+ assert.ok(HEX64.test(id))
+ const old=legacy(first.url,id)
+ await old.presence('register')
+ await old.presence('dial')
+ await shutdown()
+ const next=await launch()
+ const client=legacy(next.url,id)
+ const state=await client.presence('lookup')
+ assert.ok(!state.online&&state.call===null)
+ await client.presence('register')
+ assert.ok((await client.presence('dial')).session)
+})
+
+test('restart restores only completed registrations and requires fresh presence',async t=>{
+ const routeDirectory=mkdtempSync(join(tmpdir(),'vc-registration-'))
+ const options={routeDirectory,macKey:mac.raw,enrollOnly:true,now:()=>1000}
+ let server
+ t.after(async()=>{
+  await server?.close()
+  rmSync(routeDirectory,{recursive:true,force:true})
+ })
+ await assert.rejects(listenLocal({...options,enrollOnly:false}),/rejected/)
+ await assert.rejects(listenLocal({...options,macKey:Buffer.alloc(65)}),/invalid-config/)
+ server=await listenLocal(options)
+ await assert.rejects(listenLocal(options),/registration-store/)
+ const first=await enroll(server),second=await enroll(server,other)
+ const id=first.macPoll.body.route,otherId=second.macPoll.body.route
+ const old=legacy(server.url,id)
+ await old.presence('register')
+ await old.presence('dial')
+ const pending=await old.challenge('register')
+ const ticket=(await challenge(server,third)).body
+ const one=await post(server.url,{op:'enroll-agree',packet:packet(ticket,'agree',{pair:pairOf(third)})})
+ assert.ok(one.body.agreed&&!one.body.complete)
+ await server.close()
+ await assert.rejects(listenLocal({...options,macKey:other.raw}),/registration-store/)
+ server=await listenLocal(options)
+ const restored=legacy(server.url,id)
+ refused(await post(server.url,{op:'enroll-agree',
+  packet:packet(ticket,'agree',{pair:pairOf(third),signer:third})}))
+ refused(await post(server.url,{op:'enroll-poll',
+  packet:packet(first.ticket,'poll',{pair:pairOf(phone)})}))
+ await assert.rejects(restored.send('presence',pending,Buffer.from('vcdirect-presence/1/register')),/rejected/)
+ const snapshot=await restored.presence('lookup')
+ assert.ok(!snapshot.online&&snapshot.call===null)
+ await assert.rejects(restored.presence('dial'),/offline/)
+ await restored.presence('register')
+ assert.ok((await restored.presence('dial')).session)
+ const replacement=(await enroll(server)).macPoll.body.route
+ assert.ok(HEX64.test(replacement)&&replacement!==id)
+ await assert.rejects(restored.presence('lookup'),/rejected/)
+ await server.close()
+ server=await listenLocal(options)
+ await assert.rejects(legacy(server.url,id).presence('lookup'),/rejected/)
+ assert.ok(!(await legacy(server.url,replacement).presence('lookup')).online)
+ assert.ok(server.revokePhone(phone.raw))
+ await server.close()
+ server=await listenLocal(options)
+ await assert.rejects(legacy(server.url,replacement).presence('lookup'),/rejected/)
+ assert.ok(!(await legacy(server.url,otherId,other).presence('lookup')).online)
+ await server.close()
+ writeFileSync(join(routeDirectory,'registrations.sqlite'),'invalid')
+ await assert.rejects(listenLocal(options),/registration-store/)
+})
 
 test('enroll-only mode hides the owner bind and gives both sides the same working route',async t=>{
  const {server}=await setup(t)

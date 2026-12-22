@@ -32,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -90,6 +91,7 @@ public final class PairingControllerCheck {
             "timeout",
             "after-confirm",
             "close",
+            "close-during-reload",
             "refusals",
             "identity",
             "peer-aborts-while-prompting",
@@ -120,6 +122,7 @@ public final class PairingControllerCheck {
             PairingControllerCheck::timeout,
             PairingControllerCheck::afterConfirm,
             PairingControllerCheck::close,
+            PairingControllerCheck::closeDuringReload,
             PairingControllerCheck::refusals,
             PairingControllerCheck::identity,
             PairingControllerCheck::peerAbortsWhilePrompting,
@@ -247,6 +250,12 @@ public final class PairingControllerCheck {
             state = again.await(peers(1));
             equal(mac.id(), state.peers.get(0).id, "restart lists the same peer");
             equal("书房电脑", state.peers.get(0).name, "restart keeps the name");
+            PairingController.Peer initial = state.peers.get(0);
+            restarted.rename(initial, "  新备注  ");
+            state = again.await(status("电脑备注已更新"));
+            equal("新备注", state.peers.get(0).name, "rename persisted");
+            equal(initial.pairedAtMs, state.peers.get(0).pairedAtMs, "rename preserves pairing time");
+            equal(0L, state.peers.get(0).lastSuccessAtMs, "pairing is not display success");
             check(backend.lookup(tag()) == DeviceKeyMatch.SINGLE, "restart keeps the identity");
 
             // 忘记：记录删除，列表隐藏，身份标记保留。
@@ -270,7 +279,28 @@ public final class PairingControllerCheck {
                 state = third.await(done(1));
                 equal(mac.id(), state.peers.get(0).id, "re-paired after forgetting");
                 equal("书房电脑", state.peers.get(0).name, "name is trimmed");
+                PairingController.Peer newer = state.peers.get(0);
+                controller3.forget(initial);
+                third.await(status("未找到这台电脑"));
+                equal(1, diskCount(dir), "stale forget blocked");
+                controller3.revokeForRepair(newer);
+                state = third.await(s -> !s.busy && !s.revoked.isEmpty());
+                check(state.peers.isEmpty(), "revoked unavailable for dialing");
                 controller3.close();
+                try (Mac nextMac = new Mac(address, "accept", mac.key)) {
+                    Recorder finalEvents = new Recorder();
+                    PairingController next = controller(dir, finalEvents, backend, new ManualExpiry(), nextMac.port());
+                    next.join(nextMac.invitation, "重新配对", state.revoked.get(0));
+                    finalEvents.await(prompt());
+                    next.confirm();
+                    PairingController.State actual = finalEvents.await(done(1));
+                    equal(mac.id(), actual.peers.get(0).id, "explicit repair pins original key");
+                    check(actual.peers.get(0).pairedAtMs > newer.pairedAtMs, "repair changes epoch");
+                    next.forgetAll(actual);
+                    finalEvents.await(status("已移除全部电脑"));
+                    equal(0, diskCount(dir), "all forgotten");
+                    next.close();
+                }
             } finally {
                 second.close();
             }
@@ -470,6 +500,40 @@ public final class PairingControllerCheck {
         } finally {
             quick.close();
             delete(early);
+        }
+    }
+
+    /** 固定顺序：publish 已开始读盘，close 返回，读盘才完成。 */
+    private static void closeDuringReload() throws Exception {
+        File dir = temp();
+        BlockingQueue<Thread> readers = new LinkedBlockingQueue<>();
+        Semaphore resume = new Semaphore(0);
+        File delayed = new File(dir.getPath()) {
+            @Override public boolean isDirectory() {
+                readers.offer(Thread.currentThread());
+                // 模拟 shutdownNow 的中断无法提前结束的文件操作。
+                resume.acquireUninterruptibly();
+                return super.isDirectory();
+            }
+        };
+        Recorder recorder = new Recorder();
+        PairingController controller = new PairingController(delayed, recorder);
+        Thread closer = new Thread(controller::close);
+        try {
+            controller.refresh();
+            Thread reader = readers.poll(WAIT_MS, TimeUnit.MILLISECONDS);
+            check(reader != null, "refresh entered reload");
+            closer.start();
+            closer.join(2000L);
+            check(!closer.isAlive(), "close does not wait for reload");
+            resume.release();
+            reader.join(WAIT_MS);
+            check(!reader.isAlive(), "state worker exits after reload");
+            equal(0, recorder.count.get(), "no callback when close completes during reload");
+        } finally {
+            resume.release();
+            controller.close();
+            delete(dir);
         }
     }
 
@@ -2192,6 +2256,34 @@ public final class PairingControllerCheck {
             controller.confirm();
             recorder.await(done(1));
             equal("PairedRouteStore[1 routes]", routeSummary(dir, backend), "one route before removal");
+            PairingController.Peer selected = recorder.last().peers.get(0);
+            PairingController.Availability availability = controller.lookup(selected, (address, route, signer) -> {
+                check(route.equals(ROUTE), "lookup uses stored route");
+                try {
+                    signer.sign(Presence.Operation.LOOKUP, SESSION, clock.nowMs() + 5000);
+                } catch (PresenceException error) { throw new AssertionError("lookup signature"); }
+                try {
+                    signer.sign(Presence.Operation.DIAL, SESSION, clock.nowMs() + 5000);
+                    throw new AssertionError("cannot dial from list refresh");
+                } catch (PresenceException expected) {}
+                return PairingController.Availability.result(RendezvousClient.Kind.ONLINE,
+                    clock.nowMs() + 1000, clock.nowMs());
+            });
+            check(availability.expires == clock.nowMs() + 1000, "authenticated lookup lease");
+            check(PairingController.Availability.result(RendezvousClient.Kind.ONLINE, 10, 10)
+                == PairingController.Availability.OFFLINE, "expired lease");
+            check(PairingController.Availability.result(RendezvousClient.Kind.FAILED, 0, 10)
+                == PairingController.Availability.UNKNOWN, "do not guess offline");
+            check(PairingController.Availability.result(RendezvousClient.Kind.FAILED, RendezvousClient.Reason.REJECTED,
+                0, 0, 10) == PairingController.Availability.UNAVAILABLE, "query rejection is not revocation");
+            PairingController.Availability pending = PairingController.Availability.result(
+                RendezvousClient.Kind.PENDING_CALL, RendezvousClient.Reason.NONE, 500, 300, 100);
+            check(pending.expires == 300 && pending.afterExpiry(300).equals(PairingController.Availability.UNAVAILABLE.label),
+                "pending status cannot outlive negotiation or imply an expired lease");
+            check(PairingController.Availability.result(RendezvousClient.Kind.PENDING_CALL, RendezvousClient.Reason.NONE,
+                200, 300, 100).expires == 200, "pending status cannot outlive lease");
+            check(PairingController.Availability.result(RendezvousClient.Kind.PENDING_CALL, RendezvousClient.Reason.NONE,
+                500, 300, 300) == PairingController.Availability.UNAVAILABLE, "reject late pending status");
 
             // 未知指纹：不动任何记录。
             controller.remove("0000");
@@ -2203,6 +2295,8 @@ public final class PairingControllerCheck {
             check(!state.busy && state.peers.isEmpty(), "removed state");
             equal(0, diskCount(dir), "the record is gone");
             equal("PairedRouteStore[0 routes]", routeSummary(dir, backend), "the local route is cleaned");
+            check(controller.lookup(selected, (a, r, s) -> { throw new AssertionError("lookup after forget"); })
+                == PairingController.Availability.INVALID, "stale lookup blocked");
             controller.close();
 
             // 同一把钥匙重新普通配对：旧路由不能复活。

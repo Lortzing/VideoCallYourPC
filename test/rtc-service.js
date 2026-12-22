@@ -12,7 +12,8 @@ while(data.length<length){
  data=Buffer.concat([data,part.value])
 }
 if(data.length!==length)throw Error('invalid bootstrap')
-const server=await listenLocal({macKey:data.subarray(0,65),enrollOnly})
+const routeDirectory=enrollOnly&&process.argv[3]==='--registry'?process.argv[4]:undefined
+const server=await listenLocal({macKey:data.subarray(0,65),enrollOnly,routeDirectory})
 try{
  if(enrollOnly){
   if('bind' in server||'replace' in server)throw Error('unexpected provisioning')

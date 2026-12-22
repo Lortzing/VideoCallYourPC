@@ -687,8 +687,8 @@ struct PairingControllerCheck {
         let phoneID = hex(phoneSide.publicKey().fingerprint)
         let macID = hex(macSide.publicKey().fingerprint)
         try expect(phoneID.count == 64 && macID.count == 64, "id-length")
-        try expect(mac.peers == [PairingController.Peer(id: phoneID, name: "我的手机")], "mac-list")
-        try expect(phone.peers == [PairingController.Peer(id: macID, name: "我的电脑")], "phone-list")
+        try expect(mac.peers.map(\.id) == [phoneID] && mac.peers.first?.name == "我的手机", "mac-list")
+        try expect(phone.peers.map(\.id) == [macID] && phone.peers.first?.name == "我的电脑", "phone-list")
 
         let macStore = try macSide.reader()
         let phoneStore = try phoneSide.reader()
@@ -1177,6 +1177,34 @@ struct PairingControllerCheck {
                     && after.trustedPeers().isEmpty, "no-revive-store")
         try expect(phone.status == "该设备已在列表中" && phone.peers.count == 1, "phone-keeps-own-record")
         try expect(try Data(contentsOf: macSide.markerURL) == markerBefore, "marker-untouched")
+
+        let original = phone.peers[0]
+        guard let former = phone.toolScope(original.id) else { throw CheckFailure.failed("missing-scope") }
+        try expect(original.lastConnectedAtMs == nil, "no-pair-time-as-call")
+        phone.recordSuccess(id: original.id, scope: "stale")
+        try expect(phone.peers[0].lastConnectedAtMs == nil, "stale-call")
+        phone.recordSuccess(id: original.id, scope: former)
+        phone.rename(original, to: "  重命名  ")
+        phone.refresh()
+        try expect(phone.peers[0].lastConnectedAtMs != nil && phone.peers[0].name == "重命名", "rename-success")
+        phone.removeAll()
+        try expect(phone.peers.isEmpty && phone.removed.count == 1 && mac.removed.count == 1, "all-removed")
+        try await Task.sleep(nanoseconds: 10_000_000)
+        mac.listen(address: "127.0.0.1", name: "手机", repairing: mac.removed[0])
+        try await waitUntil("repair-invite") { !mac.invitation.isEmpty }
+        phone = phoneSide.controller(port: mac.listeningPort!)
+        phone.refresh()
+        phone.join(invitation: mac.invitation, name: "电脑", repairing: phone.removed[0])
+        try await waitUntil("repair-ready") { !mac.code.isEmpty && !phone.code.isEmpty }
+        try expect(mac.code == phone.code, "repair-confirm")
+        mac.confirm()
+        phone.confirm()
+        try await waitUntil("repair-done") { !mac.busy && !phone.busy }
+        try expect(mac.peers.count == 1 && phone.peers.count == 1 && phone.removed.isEmpty, "repair-ok")
+        phone.recordSuccess(id: original.id, scope: former)
+        phone.rename(original, to: "旧设备")
+        try expect(phone.toolScope(original.id) != former && phone.peers[0].lastConnectedAtMs == nil
+                   && phone.peers[0].name == "电脑", "delayed-call-after-repair")
     }
 
     // 撤销写入失败：不能显示撤销完成；存储恢复后 refresh 补写。
@@ -1198,8 +1226,10 @@ struct PairingControllerCheck {
         mac = macSide.controller()
         mac.refresh()
         let id = mac.peers[0].id
+        try expect(mac.callDependencies(for: id) != nil, "call-ready-before-revoke")
         storage.failSaves(true)
         mac.remove(id: id)
+        try expect(!mac.permitsCall(to: id) && mac.callDependencies(for: id) == nil, "blocked-on-unsaved-revoke")
         try expect(mac.status == "撤销未能保存，重启后可能恢复，请重试", "not-saved-status")
         try expect(mac.peers.isEmpty, "not-saved-hidden")
         mac.refresh()
@@ -1549,6 +1579,12 @@ struct PairingControllerCheck {
         try expect(mac.status == "配对完成，路由已保存" && phone.status == "配对完成，路由已保存", "enrolled-status")
         try expect(!mac.status.contains("在线") && !mac.status.contains("signal"), "enrolled-status-plain")
         try expect(mac.peers.count == 1 && phone.peers.count == 1, "enrolled-list")
+        #if os(macOS)
+        let exported = try Data(contentsOf: macSide.directory.appendingPathComponent("signal-owner.pub"))
+        try expect(exported.count == 65 && exported == macSide.publicKey().x963, "owner-public-only")
+        try expect(!FileManager.default.fileExists(atPath:
+            phoneSide.directory.appendingPathComponent("signal-owner.pub").path), "no-phone-export")
+        #endif
         try expect(mac.invitation.isEmpty && mac.code.isEmpty && phone.code.isEmpty, "enrolled-cleared")
         try expect(service.challengeCount == 1 && service.agreeCount == 2 && service.pollCount >= 3,
                    "enrolled-service")
@@ -1880,6 +1916,47 @@ struct PairingControllerCheck {
         try expect(otherMac.status == "已撤销该设备，路由清理失败，请重试", "damaged-status")
         try expect(otherMac.peers.isEmpty && otherMacSide.reader().trustedPeers().isEmpty, "damaged-revoked")
         try expect(try Data(contentsOf: routeFile) == Data("garbage".utf8), "damaged-untouched")
+        try expect(otherMac.canCleanOrphanRoutes, "explicit-retry-available")
+        otherMac.refresh()
+        try expect(otherMac.canCleanOrphanRoutes, "explicit-retry-after-refresh")
+        otherMac.cleanOrphanRoutes()
+        try expect(!otherMac.canCleanOrphanRoutes, "explicit-retry-cleared")
+        try expect(try routeRecords(otherMacSide).isEmpty, "explicit-retry-cleans-damaged-routes")
+
+        // Revoke both enrolled pairings in one transaction; never touch the phones' ledgers.
+        let bulkRoot = makeRoot()
+        defer { try? FileManager.default.removeItem(at: bulkRoot) }
+        let (host, phoneA) = newSides(bulkRoot)
+        let phoneB = Side(root: bulkRoot, name: "second", key: P256.Signing.PrivateKey())
+        let bulkService = EnrollmentService(mac: host.publicKey())
+        let (controller, a) = try await startRound(host, phoneA, service: bulkService)
+        controller.confirm()
+        a.confirm()
+        try await waitUntil("bulk-first") { !controller.busy && !a.busy }
+        try expect(controller.peers.count == 1, "bulk-first-peer")
+        controller.listen(address: "127.0.0.1", name: controller.peers[0].name)
+        let b = try await reachConfirming(controller, phoneB, signal: .text(signalText), service: bulkService)
+        controller.confirm()
+        b.confirm()
+        try await waitUntil("bulk-second") { !controller.busy && !b.busy }
+        try expect(try routeRecords(host).count == 2 && controller.peers.count == 2, "bulk-separate-routes")
+        let firstRow = controller.peers[0]
+        let secondRow = controller.peers[1]
+        try expect(firstRow.name == secondRow.name && firstRow.id != secondRow.id, "bulk-duplicate-names")
+        controller.rename(firstRow, to: "只改一台")
+        try expect(controller.peers[1] == secondRow, "bulk-rename-isolated")
+        let blocked = ToggleStorage(try PrivateFileTrustedPeerStorage(directory: host.directory))
+        host.storeOverride = { try TrustedPeerStore(storage: blocked) }
+        let pending = host.controller()
+        pending.refresh()
+        blocked.failSaves(true)
+        pending.removeAll()
+        try expect(pending.status.contains("尚未保存") && !pending.toolRecordsReady
+                   && !pending.permitsCall(to: firstRow.id) && !pending.permitsCall(to: secondRow.id), "bulk-failed-closed")
+        blocked.failSaves(false)
+        pending.refresh()
+        try expect(try pending.peers.isEmpty && pending.removed.count == 2 && routeRecords(host).isEmpty, "bulk-removed")
+        try expect(try routeRecords(phoneA).count == 1 && routeRecords(phoneB).count == 1, "bulk-local-only")
     }
 
     // MARK: 流程辅助

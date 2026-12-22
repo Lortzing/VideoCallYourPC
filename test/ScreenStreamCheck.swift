@@ -21,6 +21,15 @@ import Foundation
             precondition(assembled == data)
             try tx.acknowledge(rx.displayed())
         }
+        var background = ScreenStream()
+        for (index,kind) in [0x12,0x13,0x13,0x14,0x12].enumerated() {
+            try background.begin(Data([4]))
+            _ = try background.next()
+            try background.acknowledge(Data([UInt8(kind),0,0,0,UInt8(index+1)]))
+        }
+        try background.begin(Data([4]))
+        _ = try background.next()
+        reject { try background.acknowledge(Data([0x13,0,0,0,5])) }
         var sample = ScreenStream()
         try sample.begin(Data(repeating:7,count:16385))
         let head = try sample.next()

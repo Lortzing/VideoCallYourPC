@@ -2,7 +2,7 @@ import Foundation
 import Network
 import Combine
 
-// 第一批配对业务层（NATIVE_DELIVERY.md「第一批并行开发接口」）：macOS 与 iOS 共用，界面只读状态、只调六个方法。
+// 第一批配对业务层（NATIVE_DELIVERY.md「第一批并行开发接口」）：macOS 与 iOS 共用，界面只读状态、通过控制器操作可信记录。
 // - 角色：listen 是 Mac，创建 VCP2 邀请并等待手机；join 是手机，凭邀请连接。临时 VC1 邀请一律不进入配对。
 // - 复用 PairingSession、DeviceKey、TrustedPeers：握手、核对码、确认、登记和撤销都在原有模块里完成。
 // - 两分钟总期限从 listen/join 调用起算，包含人工核对；到期由本层结束本轮并释放通道。
@@ -33,7 +33,17 @@ public final class PairingController: ObservableObject {
         public let id: String
         /// 本地给对方的备注。
         public let name: String
+        public let pairedAtMs: Int64
+        public let lastConnectedAtMs: Int64?
+        var lastConnected: String {
+            guard let ms = lastConnectedAtMs else { return "尚无成功通话" }
+            return "最近成功 " + Date(timeIntervalSince1970: Double(ms) / 1000)
+                .formatted(date: .abbreviated, time: .shortened)
+        }
     }
+
+    // Removed devices are only selectable in the explicit re-pairing flow.
+    @Published private(set) var removed: [Peer] = []
 
     @Published public private(set) var peers: [Peer] = []
     @Published public private(set) var busy = false
@@ -141,6 +151,60 @@ public final class PairingController: ObservableObject {
     private var current: Operation?
     /// 当前 status 是否是"撤销尚未保存"的警告。
     private var revocationNotice = false
+    @Published private(set) var routeCleanupFailed = false
+    var canCleanOrphanRoutes: Bool {
+        routeCleanupFailed && toolRecordsReady && peers.isEmpty && !removed.isEmpty
+    }
+
+    // Never call revokeAll as a retry. A different process may have paired
+    // again since the UI observed the last removal. Compare the route snapshot
+    // under its own lock to avoid deleting a newer enrollment.
+    func cleanOrphanRoutes() {
+        guard canCleanOrphanRoutes else { return }
+        do {
+            let storage = try dependencies.routeStorage()
+            let snapshot = try storage.gate.withLock { try storage.load() }
+            let ledger = try trustedStore()
+            guard try ledger.trustedPeers().isEmpty, !ledger.hasUnsavedRevocation else {
+                refresh()
+                return
+            }
+            try storage.gate.withLock {
+                guard try storage.load() == snapshot else { throw PairedRouteError.invalidInput }
+                if snapshot != nil { try storage.save(PairedRouteCodec.encode([])) }
+            }
+            routeCleanupFailed = false
+            status = "失效路由已清理"
+        } catch { status = "路由清理失败，请重试" }
+    }
+    func warnMailboxCleanup() {
+        if !status.contains("收件箱清理未完成") { status += " · 本机收件箱清理未完成" }
+    }
+    func warnSuccessNotSaved() { status = "最近成功时间未保存" }
+    func routesForCleanup() throws -> Set<String> {
+        let routes = try dependencies.routeStorage()
+        guard let bytes = try routes.gate.withLock({ try routes.load() }) else { return [] }
+        return Set(try PairedRouteCodec.decode(bytes).map(\.peerID))
+    }
+    func warnRetirement() {
+        if !status.contains("服务端撤销未确认") { status += " · 服务端撤销未确认" }
+    }
+    func warnGrantReview() { status += " · 请复核自动接听授权" }
+
+    // The per-fragment check must not acquire a file lock. The session also
+    // checks the persisted pair and the process-wide revocation ledger.
+    private var callRecordsReadable = true
+    var toolRecordsReady: Bool {
+        !busy && callRecordsReadable && !revocationNotice && store?.hasUnsavedRevocation == false
+    }
+    func permitsCall(to id: String) -> Bool {
+        !busy && callRecordsReadable && !revocationNotice && peers.contains { $0.id == id }
+    }
+
+    func callDependencies(for id: String) -> Dependencies? {
+        guard permitsCall(to: id), store?.hasUnsavedRevocation == false else { return nil }
+        return dependencies
+    }
 
     /// 不触碰钥匙串、文件或网络。
     public init() {
@@ -161,41 +225,51 @@ public final class PairingController: ObservableObject {
             if store.hasUnsavedRevocation {
                 do { try store.flushPendingRevocation() } catch { unsaved = true }
             }
-            peers = try Self.list(store)
+            try reload(store)
             if !busy {
                 // 补写成功后撤掉之前的警告；其余提示不属于这里，不动。
                 if unsaved { status = Self.unsavedNotice }
                 else if revocationNotice { status = "" }
                 revocationNotice = unsaved
+                // A failed route cleanup must remain recoverable after a restart.
+                if !unsaved, peers.isEmpty, !removed.isEmpty {
+                    do {
+                        let routes = try dependencies.routeStorage()
+                        let value = try routes.gate.withLock { try routes.load() }
+                        routeCleanupFailed = try value.map { try !PairedRouteCodec.decode($0).isEmpty } ?? false
+                    } catch { routeCleanupFailed = true }
+                    if routeCleanupFailed && status.isEmpty { status = "发现失效路由，可重试清理" }
+                }
             }
         } catch {
+            callRecordsReadable = false
             if !busy { status = "设备记录无法读取" }
         }
     }
 
     /// Mac：在这个地址上创建配对邀请并等待手机。监听就绪后 invitation 才非空。
-    public func listen(address: String, name: String) {
+    public func listen(address: String, name: String, repairing: Peer? = nil) {
         guard !busy else { return }
         guard TrustedPeerRules.isValidName(name) else {
             status = "请填写有效的备注名称"
             return
         }
         do {
-            start(try PairingInvite(address: address), name: name, role: .mac)
+            start(try PairingInvite(address: address), name: name, role: .mac, repairing: repairing)
         } catch {
             status = "地址不可用，请选择本机私网或全局单播地址"
         }
     }
 
     /// 手机：凭 Mac 给出的 VCP2 邀请连接并开始握手。
-    public func join(invitation: String, name: String) {
+    public func join(invitation: String, name: String, repairing: Peer? = nil) {
         guard !busy else { return }
         guard TrustedPeerRules.isValidName(name) else {
             status = "请填写有效的备注名称"
             return
         }
         do {
-            start(try PairingInvite(text: invitation), name: name, role: .phone)
+            start(try PairingInvite(text: invitation), name: name, role: .phone, repairing: repairing)
         } catch PairingTransportError.unsupportedVersion {
             status = "这是临时通话邀请，不能用于配对"
         } catch {
@@ -238,20 +312,21 @@ public final class PairingController: ObservableObject {
             // 先看是否在可信列表里；已撤销的记录再撤销一次是空操作，用来顺带补写未保存的撤销。
             let known = try store.trustedPeers().contains { $0.peerID == id }
             try store.revoke(peerID: id, atMs: Int64(PairingHandshake.systemTime()))
-            peers = try Self.list(store)
+            try reload(store)
             revocationNotice = false
             status = known ? "已撤销该设备" : "设备不存在或已撤销"
             readable = true
         } catch TrustedPeerError.revocationNotSaved {
-            peers = (try? trustedStore()).flatMap { try? Self.list($0) } ?? []
+            reloadAfterRemoval()
             revocationNotice = true
             status = "撤销未能保存，重启后可能恢复，请重试"
             readable = true
         } catch TrustedPeerError.notFound {
-            peers = (try? trustedStore()).flatMap { try? Self.list($0) } ?? []
+            reloadAfterRemoval()
             status = "设备不存在或已撤销"
             readable = true
         } catch {
+            callRecordsReadable = false
             status = "设备记录无法读写，撤销未完成"
             readable = false
         }
@@ -260,8 +335,45 @@ public final class PairingController: ObservableObject {
         do {
             _ = try Self.clearRoute(dependencies, peerID: id, peers: { try trustedStore() })
         } catch {
+            routeCleanupFailed = true
             status += "，路由清理失败，请重试"
         }
+    }
+
+    func rename(_ peer: Peer, to input: String) {
+        guard toolRecordsReady, peers.contains(where: { $0.id == peer.id && $0.pairedAtMs == peer.pairedAtMs }) else { return }
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard TrustedPeerRules.isValidName(name) else { status = "请填写有效的备注名称"; return }
+        do {
+            let store = try trustedStore()
+            try store.rename(peerID: peer.id, to: name, pairedAtMs: peer.pairedAtMs)
+            try reload(store)
+            status = "设备备注已更新"
+        } catch { status = "改名失败，请刷新设备列表后重试" }
+    }
+
+    /// Revoke the whole snapshot in one ledger transaction, including pending writes.
+    func removeAll() {
+        guard !busy else { return }
+        callRecordsReadable = false
+        do {
+            let store = try trustedStore()
+            try store.revokeAll(atMs: dependencies.nowMs())
+            try reload(store)
+            revocationNotice = false
+            status = "已撤销所有设备"
+        } catch TrustedPeerError.revocationNotSaved {
+            reloadAfterRemoval()
+            revocationNotice = true
+            status = Self.unsavedNotice
+        } catch {
+            status = "设备记录无法读写，全部撤销未完成"
+            return
+        }
+        do {
+            _ = try Self.clearRoute(dependencies, peerID: nil, peers: { try trustedStore() })
+            routeCleanupFailed = false
+        } catch { routeCleanupFailed = true; status += "，路由清理失败，请重试" }
     }
 
     // MARK: 一轮操作
@@ -279,6 +391,7 @@ public final class PairingController: ObservableObject {
         let role: PairingTransport.Role
         /// 本轮采用的信令端点；开始时已核对，不会是损坏的配置。
         let signal: SignalConfig
+        let repairing: DeviceKeyPublic?
         let decision = Decision()
         let startedAt = Date()
         var phase: Phase = .preparing
@@ -289,11 +402,12 @@ public final class PairingController: ObservableObject {
         /// 本轮核对过的身份；核对完成之前取消或到期，本轮不可能有设备入库。
         var identity: Identity?
 
-        init(invite: PairingInvite, name: String, role: PairingTransport.Role, signal: SignalConfig) {
+        init(invite: PairingInvite, name: String, role: PairingTransport.Role, signal: SignalConfig, repairing: DeviceKeyPublic?) {
             self.invite = invite
             self.name = name
             self.role = role
             self.signal = signal
+            self.repairing = repairing
         }
     }
 
@@ -341,14 +455,24 @@ public final class PairingController: ObservableObject {
         }
     }
 
-    private func start(_ invite: PairingInvite, name: String, role: PairingTransport.Role) {
+    private func start(_ invite: PairingInvite, name: String, role: PairingTransport.Role, repairing: Peer?) {
         // 配置先于身份和连接核对：损坏时不创建轮次，不碰密钥，不建立连接。
         let signal = Self.configuredEndpoint(dependencies.signalEndpoint())
         guard signal != .invalid else {
             status = Self.invalidConfigNotice
             return
         }
-        let op = Operation(invite: invite, name: name, role: role, signal: signal)
+        var expected: DeviceKeyPublic?
+        if let repairing {
+            guard toolRecordsReady, removed.contains(repairing),
+                  let old = try? trustedStore().peer(peerID: repairing.id), old.isRevoked,
+                  old.pairedAtMs == repairing.pairedAtMs else {
+                status = "无法确认已撤销设备，请刷新后重试"
+                return
+            }
+            expected = old.key
+        }
+        let op = Operation(invite: invite, name: name, role: role, signal: signal, repairing: expected)
         let dependencies = self.dependencies
         current = op
         busy = true
@@ -371,7 +495,21 @@ public final class PairingController: ObservableObject {
             let dependencies = self.dependencies
             let signal = op.signal
             // 钥匙串、标记和记录文件的读写都不放在主线程。
-            let prepared = try await Task.detached { try Self.prepare(dependencies, signal: signal) }.value
+            let provisionMac = op.role == .mac
+            let prepared = try await Task.detached {
+                let result = try Self.prepare(dependencies, signal: signal)
+                #if os(macOS)
+                if provisionMac, let directory = result.directory {
+                    // Only the already verified public point is provisioned.
+                    // The private key never leaves its original device store.
+                    let file = try PrivateFileTrustedPeerStorage(directory: directory, fileName: "signal-owner.pub")
+                    try file.gate.withLock {
+                        if try file.load() != result.identity.key.x963 { try file.save(result.identity.key.x963) }
+                    }
+                }
+                #endif
+                return result
+            }.value
             try Task.checkCancellation()
             let identity = prepared.identity
             op.identity = identity
@@ -404,7 +542,7 @@ public final class PairingController: ObservableObject {
             guard case .endpoint(let endpoint) = signal, let directory = prepared.directory else {
                 // 没有配置：普通配对，不发起任何登记请求。
                 _ = try await PairingSession.exchange(channel, key: identity.key, signer: signer,
-                                                       store: identity.store, name: op.name, confirm: confirm)
+                                                       store: identity.store, name: op.name, repairing: op.repairing, confirm: confirm)
                 finish(op, "配对完成，已加入设备列表")
                 return
             }
@@ -417,7 +555,7 @@ public final class PairingController: ObservableObject {
                                                  transport: dependencies.enrollmentTransport)
             let result = try await PairingSession.exchangeWithEnrollment(
                 channel, key: identity.key, signer: signer, store: identity.store, name: op.name,
-                nowMs: dependencies.nowMs, provider: op.role == .mac ? enrollment.provider : nil,
+                repairing: op.repairing, nowMs: dependencies.nowMs, provider: op.role == .mac ? enrollment.provider : nil,
                 confirm: confirm)
             // 返回即表示对端已写入可信记录：之后的失败只影响路由，不再撤销配对。
             op.phase = .enrolling
@@ -503,9 +641,7 @@ public final class PairingController: ObservableObject {
         invitation = ""
         listeningPort = nil
         status = message
-        if let store = try? trustedStore() {
-            peers = (try? Self.list(store)) ?? peers
-        }
+        do { try reload(trustedStore()) } catch { callRecordsReadable = false }
     }
 
     // MARK: 设备列表
@@ -517,10 +653,18 @@ public final class PairingController: ObservableObject {
         return created
     }
 
-    nonisolated private static func list(_ store: TrustedPeerStore) throws -> [Peer] {
-        try store.trustedPeers()
-            .sorted { ($0.pairedAtMs, $0.peerID) < ($1.pairedAtMs, $1.peerID) }
-            .map { Peer(id: $0.peerID, name: $0.name) }
+    private func reloadAfterRemoval() {
+        do { try reload(trustedStore()) }
+        catch { callRecordsReadable = false; peers = []; removed = [] }
+    }
+
+    func reload(_ store: TrustedPeerStore) throws {
+        let records = try store.all().sorted { ($0.pairedAtMs, $0.peerID) < ($1.pairedAtMs, $1.peerID) }
+        let row: (TrustedPeer) -> Peer = { Peer(id: $0.peerID, name: $0.name, pairedAtMs: $0.pairedAtMs,
+                                               lastConnectedAtMs: $0.lastConnectedAtMs) }
+        peers = records.filter { !$0.isRevoked }.map(row)
+        removed = records.filter(\.isRevoked).map(row)
+        callRecordsReadable = true
     }
 
     // MARK: 本机身份
@@ -589,16 +733,18 @@ public final class PairingController: ObservableObject {
         }
     }
 
-    /// 清除一台设备的本地路由。没有路由文件时不读取钥匙串。
-    /// 清除只删这条记录，不改动可信记录；失败由调用方提示重试。
-    nonisolated static func clearRoute(_ dependencies: Dependencies, peerID: String,
+    /// 仅在明确选择全部撤销时传 nil。没有路由文件时不读取钥匙串。
+    nonisolated static func clearRoute(_ dependencies: Dependencies, peerID: String?,
                                        peers: () throws -> TrustedPeerStore) throws -> Bool {
         let storage = try dependencies.routeStorage()
         guard try storage.gate.withLock({ try storage.load() }) != nil else { return false }
         let key = try dependencies.deviceKey()
         // clear 不签名、不核对身份：这里构造的签名器只用于打开记录，不会被使用。
         let signer = PresenceSigner(role: .mac, localKey: try key.load(), key: key, peers: try peers())
-        return try PairedRouteStore(storage: storage, signer: signer).clear(peerID: peerID)
+        let routes = PairedRouteStore(storage: storage, signer: signer)
+        if let peerID { return try routes.clear(peerID: peerID) }
+        try routes.clearAll()
+        return true
     }
 
     /// 配对前核对本机身份。已有合法密钥时只登记一次标记；密钥缺失时只有从未登记过身份、

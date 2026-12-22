@@ -8,3 +8,5 @@ swiftc -parse-as-library "${sources[@]}" test/AutoAnswerGuardCheck.swift -o "$ou
 "$out/guard"
 swiftc -parse-as-library "${sources[@]}" native/{AccessPolicy,AutoAdmission}.swift test/AutoAdmissionCheck.swift -o "$out/check"
 "$out/check"
+swiftc -parse-as-library "${sources[@]}" native/{AccessPolicy,AutoAdmission,StandbyGrant}.swift test/StandbyGrantCheck.swift -o "$out/grants"
+"$out/grants"

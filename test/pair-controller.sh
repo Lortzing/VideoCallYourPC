@@ -20,7 +20,7 @@ done
 javac --release 8 -Xlint:-options -classpath "$platform" -d "$out/classes" \
   "${java_sources[@]}" android/src/{Direct,AndroidKeyStoreBackend,RendezvousWire}.java android/test/{MacConfirmation,DeviceKeyCheck,PairingControllerCheck}.java
 run_check java -Djdk.net.hosts.file=/dev/null -cp "$out/classes" com.lortzing.videocall.PairingControllerCheck
-swiftc -DLOOPBACK -parse-as-library native/Link.swift "${swift_sources[@]}" test/PairingControllerCheck.swift -o "$out/check"
+swiftc -DLOOPBACK -parse-as-library native/{Link,DeliveryScope}.swift "${swift_sources[@]}" test/PairingControllerCheck.swift -o "$out/check"
 run_check "$out/check"
-swiftc -parse-as-library native/{Link,InvitationUI}.swift "${swift_sources[@]}" test/PairingControllerCheck.swift -o "$out/production"
+swiftc -parse-as-library native/{Link,InvitationUI,DeliveryScope}.swift "${swift_sources[@]}" test/PairingControllerCheck.swift -o "$out/production"
 run_check "$out/production"

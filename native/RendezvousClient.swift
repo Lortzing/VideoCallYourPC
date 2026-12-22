@@ -485,6 +485,27 @@ struct RendezvousClient: Sendable {
         } catch let error as PresenceError { throw RendezvousError.presence(error) }
     }
 
+    // Only the Mac may sign a removal, before its local ledger is revoked.
+    // Capture the finished bytes and transport, never a reusable signer.
+    func prepareRetirement() throws -> @Sendable () async -> Bool {
+        guard signer.role == .mac else { throw RendezvousError.invalidRequest }
+        let pair = try checkedPair()
+        let expiry = try clock() + 45_000
+        let message = Data("vcdirect-retire/1".utf8)
+        let input = try SignalInput.encode(role: .mac, mac: pair.mac, phone: pair.phone,
+            session: routeID, expiresAt: UInt64(expiry), message: message)
+        let packet = Self.packetJSON(protocolID: PresenceRules.protocolID, role: .mac,
+            session: routeID, expiresAtMs: expiry, message: message, signature: try pair.key.sign(input))
+        let body = try Self.enrollmentBody(fields: [("op","retire-route"), ("packet",packet)])
+        return { [endpoint,timeoutSeconds,transport,nowMs] in
+            guard !Task.isCancelled, nowMs() < expiry, let value = try? await Self.exchange(endpoint: endpoint, timeoutSeconds: timeoutSeconds,
+                                                       transport: transport, body: body),
+                  case .object(let fields) = value, fields.count == 1,
+                  case .boolean(true)? = fields["retired"] else { return false }
+            return true
+        }
+    }
+
     func clock() throws -> Int64 {
         let now = nowMs()
         guard TrustedPeerRules.isValidTimeMs(now) else { throw RendezvousError.clockAnomaly }
